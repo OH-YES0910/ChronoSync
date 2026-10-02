@@ -17,6 +17,7 @@ fn main() {
             export_video::pick_save_location,
             export_video::reveal_in_explorer,
             export_video::export_video_native,
+            export_video::cancel_export,
             export_video::extract_speed_frames_batch,
             export_video::cleanup_speed_frames,
             export_video::get_speed_frames_dir

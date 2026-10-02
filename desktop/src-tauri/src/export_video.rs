@@ -2,6 +2,8 @@
 use std::io::{BufRead as _, BufWriter, Write as _};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -10,6 +12,15 @@ use tauri::Emitter;
 
 // 隐藏子进程的终端窗口：ffmpeg.exe / explorer 可能弹出黑色控制台
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+// 正在运行的导出 ffmpeg 子进程：cancel_export 命令据此终止（对齐安卓 cancelExport + 前端看门狗）
+static EXPORT_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+// 取消标志：覆盖「子进程已被前端线程取走、正在等待退出」的窗口期
+static EXPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn export_child_lock() -> std::sync::MutexGuard<'static, Option<std::process::Child>> {
+    EXPORT_CHILD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// 给子进程加 CREATE_NO_WINDOW（仅 Windows 有效），隐藏弹出的终端窗口
 fn hide_console(cmd: &mut std::process::Command) {
@@ -331,7 +342,11 @@ fn ffmpeg_export(
     candidates.push("libx264".into());
 
     let mut last_err = String::new();
+    EXPORT_CANCELLED.store(false, Ordering::SeqCst);
     for enc in &candidates {
+        if EXPORT_CANCELLED.load(Ordering::SeqCst) {
+            return Err("导出已取消".into());
+        }
         let _ = std::fs::remove_file(&out_path);
         let mut cmd = std::process::Command::new(&ff);
         cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
@@ -367,16 +382,22 @@ fn ffmpeg_export(
         .stderr(Stdio::piped());
         hide_console(&mut cmd);
 
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 last_err = e.to_string();
                 continue;
             }
         };
+        // 注册到全局句柄，供 cancel_export 命令终止
+        {
+            let mut g = export_child_lock();
+            *g = Some(child);
+        }
 
-        // 进度：解析 -progress pipe:1 的 frame=N 行
-        if let Some(stdout) = child.stdout.take() {
+        // 进度：解析 -progress pipe:1 的 frame=N 行（stdout 从全局句柄取出）
+        let stdout = export_child_lock().as_mut().and_then(|c| c.stdout.take());
+        if let Some(stdout) = stdout {
             let app2 = app.clone();
             let reader = std::io::BufReader::new(stdout);
             let mut last_emit = Instant::now();
@@ -396,7 +417,15 @@ fn ffmpeg_export(
             }
         }
 
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        // 取回句柄等待结束（已被 cancel_export take 走则说明任务被取消）
+        let output = match export_child_lock().take() {
+            Some(c) => c.wait_with_output().map_err(|e| e.to_string())?,
+            None => return Err("导出已取消".into()),
+        };
+        if EXPORT_CANCELLED.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&out_path);
+            return Err("导出已取消".into());
+        }
         if output.status.success() {
             let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
             let _ = app.emit(
@@ -423,6 +452,16 @@ fn ffmpeg_export(
     }
 
     Err(if last_err.is_empty() { "导出失败".into() } else { last_err })
+}
+
+/// 终止正在进行的导出：前端看门狗（30 秒无进度回调）超时时调用，对齐安卓 cancelExport
+#[tauri::command]
+pub fn cancel_export() -> Result<(), String> {
+    EXPORT_CANCELLED.store(true, Ordering::SeqCst);
+    if let Some(mut c) = export_child_lock().take() {
+        let _ = c.kill();
+    }
+    Ok(())
 }
 
 // ===== FFmpeg 帧提取（速度曲线扫描用）=====
@@ -454,8 +493,29 @@ pub fn get_speed_frames_dir() -> Result<String, String> {
     Ok(speed_frames_dir().to_string_lossy().to_string())
 }
 
-/// 批量提取帧：一次性从视频中提取多个时间戳的帧，保存为 PNG。
-/// 使用硬件加速（自动选择）和多线程解码，比逐帧调用快 N 倍。
+/// 删除目录中属于指定 prefix 的旧帧文件（.png/.jpg）。
+/// 上次中途失败的残留会让输出计数校验永远对不上，导致所有快速路径被
+/// 误判失败、掉进逐帧回落（每帧起一个 ffmpeg 进程，极慢）。
+fn cleanup_prefix_files(out_dir: &PathBuf, prefix: &str) {
+    let p = format!("{prefix}_");
+    if let Ok(entries) = std::fs::read_dir(out_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&p) && (name.ends_with(".png") || name.ends_with(".jpg")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// 批量提取帧：一次性从视频中提取多个时间戳的帧，保存为 JPEG。
+/// 性能要点：
+/// 1. `-ss` 前置于 `-i`（前置 seek）：从最早目标时间戳前 0.5s 开始解码，
+///    避免 select 过滤器从片头解码整条视频
+/// 2. 输出 JPEG（-q:v 2）：编码比 PNG 快一个量级，JS 侧解码同样更快；
+///    识别前会二值化，压缩痕迹无影响
+/// 3. scale 到 ≤960px 宽：OCR 裁剪区域最大 300px 宽，足够用，
+///    编码/解码成本随像素数下降
 /// 返回 "ok" 或错误信息。
 #[tauri::command]
 pub fn extract_speed_frames_batch(
@@ -470,68 +530,104 @@ pub fn extract_speed_frames_batch(
     let ffmpeg = find_ffmpeg().ok_or_else(|| "未找到 ffmpeg.exe".to_string())?;
 
     let out_dir = speed_frames_dir();
+    cleanup_prefix_files(&out_dir, &prefix);
 
-    // 构建 select 表达式
-    let select_parts: Vec<String> = timestamps.iter().map(|ts| {
-        format!("between(t,{:.3},{:.3})", ts - 0.01, ts + 0.01)
-    }).collect();
-    let select_expr = select_parts.join("+");
+    // 前置 seek 到最早目标前 0.5s；-ss 前置于 -i 时输出 t 从 ~0 开始，
+    // select 窗口需同步平移（t = 原始时间戳 - seek）
+    let min_ts = timestamps.iter().cloned().fold(f64::INFINITY, f64::min);
+    let seek = (min_ts - 0.5).max(0.0);
+    let build_select = |shift: bool| -> String {
+        timestamps.iter().map(|ts| {
+            let t = if shift { (ts - seek).max(0.0) } else { *ts };
+            format!("between(t,{:.3},{:.3})", t - 0.01, t + 0.01)
+        }).collect::<Vec<_>>().join("+")
+    };
+    // trunc(min(iw,960)/2)*2：不放大 + mjpeg 要求的偶数尺寸（单引号保护逗号）；
+    // out_range=full + yuvj420p：mjpeg 编码器要求 full-range YUV（ffmpeg 8 默认拒绝 limited-range）
+    let scale = "scale=w='trunc(min(iw,960)/2)*2':h=-2:out_range=full,format=yuvj420p";
+    let vf_seeking = format!("select='{}',{scale}", build_select(true));
+    let vf_full = format!("select='{}',{scale}", build_select(false));
 
-    // 方案1：硬件加速 + 多线程
+    let out_base = format!("{}/{}_%04d.jpg", out_dir.to_string_lossy(), prefix);
+    let seek_arg = format!("{seek:.3}");
+
+    let check = |out: &std::process::Output| -> bool {
+        out.status.success() && count_output_files(&out_dir, &prefix) == timestamps.len()
+    };
+
+    // 方案1：前置 seek + 硬件加速（自动选择）+ 多线程
     let hwaccels = ["d3d12va", "d3d11va", "dxva2", "qsv", "cuda", "vaapi"];
     for hwaccel in &hwaccels {
         let output = std::process::Command::new(&ffmpeg)
             .args([
                 "-hwaccel", hwaccel,
                 "-hwaccel_output_format", "nv12",
+                "-ss", &seek_arg,
                 "-threads", "0",
                 "-i", &video_path,
-                "-vf", &format!("select='{select_expr}'"),
+                "-vf", &vf_seeking,
                 "-vsync", "vfr",
                 "-f", "image2",
+                "-q:v", "2",
                 "-y",
-                &format!("{}/{}_%04d.png", out_dir.to_string_lossy(), prefix),
+                &out_base,
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output();
 
         if let Ok(out) = output {
-            if out.status.success() {
-                let expected = timestamps.len();
-                let actual = count_output_files(&out_dir, &prefix);
-                if actual == expected {
-                    return Ok("ok".into());
-                }
+            if check(&out) {
+                return Ok("ok".into());
             }
         }
     }
 
-    // 方案2：纯软解 + 多线程
+    // 方案2：前置 seek + 纯软解 + 多线程
     let output = std::process::Command::new(&ffmpeg)
         .args([
+            "-ss", &seek_arg,
             "-threads", "0",
             "-i", &video_path,
-            "-vf", &format!("select='{select_expr}'"),
+            "-vf", &vf_seeking,
             "-vsync", "vfr",
             "-f", "image2",
+            "-q:v", "2",
             "-y",
-            &format!("{}/{}_%04d.png", out_dir.to_string_lossy(), prefix),
+            &out_base,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
 
-    if output.status.success() {
-        let expected = timestamps.len();
-        let actual = count_output_files(&out_dir, &prefix);
-        if actual == expected {
-            return Ok("ok".into());
-        }
+    if check(&output) {
+        return Ok("ok".into());
     }
 
-    // 方案3：回落 - 逐帧提取
+    // 方案3：不 seek 全量解码（-ss 与 select 组合异常时的保底，select 用原始时间戳）
+    cleanup_prefix_files(&out_dir, &prefix);
+    let output = std::process::Command::new(&ffmpeg)
+        .args([
+            "-threads", "0",
+            "-i", &video_path,
+            "-vf", &vf_full,
+            "-vsync", "vfr",
+            "-f", "image2",
+            "-q:v", "2",
+            "-y",
+            &out_base,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+    if check(&output) {
+        return Ok("ok".into());
+    }
+
+    // 方案4：回落 - 逐帧提取（同样走 seek + JPEG）
     extract_speed_frames_fallback(&ffmpeg, &video_path, &timestamps, &prefix, &out_dir)
 }
 
@@ -542,7 +638,7 @@ fn count_output_files(out_dir: &PathBuf, prefix: &str) -> usize {
             entries.filter_map(|e| e.ok())
                 .filter(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with(&format!("{prefix}_")) && name.ends_with(".png")
+                    name.starts_with(&format!("{prefix}_")) && name.ends_with(".jpg")
                 })
                 .count()
         })
@@ -558,7 +654,7 @@ fn extract_speed_frames_fallback(
     out_dir: &PathBuf,
 ) -> Result<String, String> {
     for (i, ts) in timestamps.iter().enumerate() {
-        let out_file = out_dir.join(format!("{}_{:04}.png", prefix, i + 1));
+        let out_file = out_dir.join(format!("{}_{:04}.jpg", prefix, i + 1));
         let output = std::process::Command::new(ffmpeg)
             .args([
                 "-ss",
@@ -567,8 +663,12 @@ fn extract_speed_frames_fallback(
                 video_path,
                 "-vframes",
                 "1",
+                "-vf",
+                "scale=w='trunc(min(iw,960)/2)*2':h=-2:out_range=full,format=yuvj420p",
                 "-f",
                 "image2",
+                "-q:v",
+                "2",
                 "-y",
                 &out_file.to_string_lossy(),
             ])

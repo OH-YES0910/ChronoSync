@@ -14,6 +14,8 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 桥接契约（与 iOS Swift 实现同名同签名）：
@@ -34,6 +36,10 @@ class NativeBridge(private val context: Context) {
 
     private val exportExecutor = Executors.newSingleThreadExecutor()
 
+    // 抽帧线程池：2 并发（多视频真并行，同时不会耗尽低端机的硬件解码会话）
+    private val extractExecutor = Executors.newFixedThreadPool(2)
+    private val extractCancelFlag = AtomicBoolean(false)
+
     @Volatile
     private var currentExporter: FfmpegExport? = null
 
@@ -46,6 +52,20 @@ class NativeBridge(private val context: Context) {
     // ===== 上传文件持久化（供原生导出读盘，契约同 Tauri）=====
 
     private fun uploadsDir(): File = File(context.cacheDir, "uploads").apply { mkdirs() }
+
+    /**
+     * 清理 48 小时前的上传临时文件（对齐桌面 cleanup_stale_uploads），
+     * 由 MainActivity 启动时调用，防止 cacheDir/uploads 只增不减。
+     */
+    fun cleanupStaleUploads() {
+        try {
+            val cutoff = System.currentTimeMillis() - 48 * 3600 * 1000L
+            uploadsDir().listFiles()?.forEach { f ->
+                if (f.lastModified() < cutoff) f.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     /** 成功返回文件路径；失败返回 "!" + 错误信息（JS 侧据此判断） */
     @JavascriptInterface
@@ -204,29 +224,54 @@ class NativeBridge(private val context: Context) {
 
     private fun speedFramesDir(): File = File(context.cacheDir, "speed_frames").apply { mkdirs() }
 
-    /** 返回速度帧缓存目录（JS 侧用此路径构造 PNG 输出路径） */
+    /** 返回速度帧缓存目录（JS 侧用此路径构造 JPEG 输出路径） */
     @JavascriptInterface
     fun getSpeedFramesDir(): String = speedFramesDir().absolutePath
 
     /**
-     * 批量提取帧：使用 MediaCodec 硬件解码，一次性提取一个视频的所有帧。
-     * 比 FFmpeg 软解快 5-10 倍。
-     * @param videoPath 视频文件路径
-     * @param timestampsJson JSON 数组，如 "[0.5,1.0,1.5]"
-     * @param prefix 输出文件名前缀
-     * @return 成功返回 "ok"；失败返回 "!" + 错误信息
+     * 异步批量抽帧（对齐 exportVideoAsync 模式，取代旧的同步版本）：
+     * 立即返回 true；进度/结果经 evaluateJavascript 回调 window.__onNativeExtract：
+     * {"jobId":n,"stage":"progress","pct":p} / {"jobId":n,"stage":"done"} / {"stage":"error","error":str}
+     * 线程池 2 并发实现多视频真并行；前端 30 秒无回调会调 cancelExtract() 兜底防卡死。
+     * @return 成功提交返回 true
      */
     @JavascriptInterface
-    fun extractSpeedFramesBatch(videoPath: String, timestampsJson: String, prefix: String): String {
-        return try {
-            val timestamps = org.json.JSONArray(timestampsJson)
-            if (timestamps.length() == 0) return "!empty timestamps"
-
-            val outDir = speedFramesDir()
-            MediaCodecExtractor.extractFrames(videoPath, timestamps, prefix, outDir)
-        } catch (e: Throwable) {
-            "!extractSpeedFramesBatch: ${e.message ?: e.javaClass.simpleName}"
+    fun extractSpeedFramesAsync(jobId: Int, videoPath: String, timestampsJson: String, prefix: String): Boolean {
+        extractCancelFlag.set(false)
+        extractExecutor.execute {
+            try {
+                val timestamps = org.json.JSONArray(timestampsJson)
+                if (timestamps.length() == 0) throw IllegalArgumentException("empty timestamps")
+                val lastEmit = AtomicLong(0L)
+                val res = MediaCodecExtractor.extractFrames(
+                    videoPath, timestamps, prefix, speedFramesDir(),
+                    onProgress = { pct ->
+                        // 每 400ms 上报一次，避免刷爆 evaluateJavascript
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit.getAndSet(now) > 400) {
+                            val p = JSONObject().put("jobId", jobId).put("stage", "progress").put("pct", pct)
+                            evaluator?.invoke("window.__onNativeExtract && window.__onNativeExtract($p)")
+                        }
+                    },
+                    isCancelled = { extractCancelFlag.get() }
+                )
+                if (res.startsWith("!")) throw IllegalStateException(res)
+                val d = JSONObject().put("jobId", jobId).put("stage", "done")
+                evaluator?.invoke("window.__onNativeExtract && window.__onNativeExtract($d)")
+            } catch (e: Throwable) {
+                val err = JSONObject().put("jobId", jobId).put("stage", "error")
+                    .put("error", e.message ?: e.toString())
+                evaluator?.invoke("window.__onNativeExtract && window.__onNativeExtract($err)")
+            }
         }
+        return true
+    }
+
+    /** 取消正在进行的抽帧（前端看门狗超时调用），对齐 cancelExport */
+    @JavascriptInterface
+    fun cancelExtract(): Boolean {
+        extractCancelFlag.set(true)
+        return true
     }
 
     /** 清理速度帧缓存目录 */

@@ -20,7 +20,10 @@ import kotlin.math.min
  * 1. MediaExtractor 解封装 MP4 → H.264 码流包
  * 2. MediaCodec 用 GPU 硬解 H.264 → YUV 帧
  * 3. YUV → RGB（Bt.601 公式）
- * 4. 按目标时间戳在流中找到最近帧，写入 PNG
+ * 4. 按目标时间戳在流中找到最近帧，缩放后写入 JPEG
+ *
+ * 性能要点：非目标帧直接 releaseOutputBuffer 跳过，不做 YUV→RGB 转换
+ * （采样率为 N 时省掉 N-1 帧的逐像素转换）；JPEG 编码 + 缩图远快于全尺寸 PNG。
  *
  * 相比 FFmpeg 软解：CPU 占用从 80% 降到 10%，速度快 5-10 倍。
  */
@@ -29,14 +32,21 @@ object MediaCodecExtractor {
     private const val TAG = "MediaCodecExtract"
     private const val TIMEOUT_US = 10_000L
 
+    /** 抽帧输出最大宽度：OCR 裁剪区域最大 300px 宽，960px 帧足够，编码/解码成本大幅下降 */
+    private const val MAX_FRAME_WIDTH = 960
+
     /**
+     * @param onProgress 解码进度回调（0~99，按解码位置在首末目标时间戳间的比例）
+     * @param isCancelled 取消检查：返回 true 时尽快中止并返回 "!已取消"
      * @return "ok" 或 "!" 开头的错误信息
      */
     fun extractFrames(
         videoPath: String,
         timestamps: org.json.JSONArray,
         prefix: String,
-        outDir: File
+        outDir: File,
+        onProgress: ((pct: Int) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null
     ): String {
         val targetTimesUs = LongArray(timestamps.length()) { i ->
             (timestamps.getDouble(i) * 1_000_000).toLong()
@@ -82,6 +92,9 @@ object MediaCodecExtractor {
             var nextTargetIdx = 0
 
             while (!outputDone) {
+                if (isCancelled?.invoke() == true) {
+                    return "!已取消"
+                }
                 // 喂输入
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(TIMEOUT_US)
@@ -102,28 +115,32 @@ object MediaCodecExtractor {
                 // 读输出
                 val outIdx = codec.dequeueOutputBuffer(info, TIMEOUT_US)
                 if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)!!
-                    outBuf.position(info.offset)
-                    outBuf.limit(info.offset + info.size)
+                    // 进度：解码位置在「首个目标前 0.5s」与「最后一个目标」之间的比例
+                    if (onProgress != null && targetTimesUs.isNotEmpty()) {
+                        val base = targetTimesUs[0] - 500_000
+                        val span = (targetTimesUs[targetTimesUs.size - 1] - base).coerceAtLeast(1L)
+                        val pct = ((info.presentationTimeUs - base).coerceIn(0L, span) * 100 / span).toInt()
+                        onProgress(pct)
+                    }
 
-                    // YUV 帧 → RGB Bitmap
-                    val bmp = yuv420ToBitmap(
-                        codec.outputFormat,
-                        outBuf,
-                        info.size
-                    )
+                    // 命中下一个目标时间戳（±50ms）才做 YUV→RGB 转换和落盘，
+                    // 其余帧直接跳过：这是抽帧阶段最大的单项开销
+                    val isTarget = nextTargetIdx < targetTimesUs.size &&
+                            abs(info.presentationTimeUs - targetTimesUs[nextTargetIdx]) <= 50_000
 
-                    if (bmp != null && nextTargetIdx < targetTimesUs.size) {
-                        val pts = info.presentationTimeUs
-                        val target = targetTimesUs[nextTargetIdx]
-                        // 找到最近的帧（在 ±50ms 内）
-                        if (abs(pts - target) <= 50_000) {
-                            val outFile = File(outDir, "${prefix}_${"%04d".format(nextTargetIdx + 1)}.png")
-                            savePng(bmp, outFile)
+                    if (isTarget) {
+                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+
+                        val bmp = yuv420ToBitmap(codec.outputFormat, outBuf, info.size)
+                        if (bmp != null) {
+                            val outFile = File(outDir, "${prefix}_${"%04d".format(nextTargetIdx + 1)}.jpg")
+                            saveImage(bmp, outFile)
                             nextTargetIdx++
+                            bmp.recycle()
                         }
                     }
-                    bmp?.recycle()
                     codec.releaseOutputBuffer(outIdx, false)
 
                     if (nextTargetIdx >= targetTimesUs.size) {
@@ -258,12 +275,22 @@ object MediaCodecExtractor {
     }
 
     /**
-     * 保存 Bitmap 为 PNG
+     * 缩放（≤960px 宽）后保存为 JPEG。
+     * 全尺寸 1080p PNG 压缩每帧上百毫秒，是抽帧阶段最大开销；JPEG ~90 质量快一个量级，
+     * 且识别前会二值化，压缩痕迹无影响。
      */
-    private fun savePng(bmp: Bitmap, file: File) {
-        FileOutputStream(file).use { out ->
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+    private fun saveImage(bmp: Bitmap, file: File) {
+        val outBmp = if (bmp.width > MAX_FRAME_WIDTH) {
+            val w = MAX_FRAME_WIDTH
+            val h = (bmp.height.toLong() * w / bmp.width).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bmp, w, h, true)
+        } else {
+            bmp
         }
+        FileOutputStream(file).use { out ->
+            outBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        }
+        if (outBmp !== bmp) outBmp.recycle()
     }
 }
 

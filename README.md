@@ -9,7 +9,7 @@
 ChronoSync/
 ├─ www/        网页版源码（唯一一份，三端共享）
 ├─ desktop/    Windows 桌面壳（Tauri v2 + 原生 ffmpeg 导出）
-└─ android/    安卓壳（WebView + 原生 OCR / 原生导出）
+└─ android/    安卓壳（WebView + 网页 WASM OCR / 原生导出）
 ```
 
 ## 三端架构一览

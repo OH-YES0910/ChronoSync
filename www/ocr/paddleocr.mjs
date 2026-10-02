@@ -18507,7 +18507,8 @@ var {
 var import_clipper_lib = __toESM(require_clipper(), 1);
 
 // Users/houjia/Documents/GitHub/ChronoSync/ocr/paddleocr/shims/opencv-shim.mjs
-var opencv_shim_default = window.cv;
+// worker 补丁：Worker 里没有 window（ocr-worker.js 会先垫 self.window = self 并 importScripts opencv）
+var opencv_shim_default = typeof window !== "undefined" ? window.cv : globalThis.cv;
 
 // Users/houjia/Documents/GitHub/ChronoSync/ocr/paddleocr/node_modules/@paddleocr/paddleocr-js/dist/index.mjs
 var __defProp2 = Object.defineProperty;
@@ -18814,7 +18815,8 @@ async function sourceToImageBitmap(source) {
     return createImageBitmap(source);
   }
   if (source instanceof ImageData) {
-    const canvas = document.createElement("canvas");
+    // worker 补丁：Worker 无 document，回退 OffscreenCanvas
+    const canvas = typeof document < "u" ? document.createElement("canvas") : new OffscreenCanvas(source.width, source.height);
     canvas.width = source.width;
     canvas.height = source.height;
     const ctx = canvas.getContext("2d");
@@ -18834,7 +18836,8 @@ async function sourceToClonedImageBitmap(source) {
   return sourceToImageBitmap(source);
 }
 function bitmapToSourceMat(cv, imageBitmap) {
-  const canvas = document.createElement("canvas");
+  // worker 补丁：Worker 无 document，回退 OffscreenCanvas（predict 的每张图都走这里）
+  const canvas = typeof document < "u" ? document.createElement("canvas") : new OffscreenCanvas(imageBitmap.width, imageBitmap.height);
   canvas.width = imageBitmap.width;
   canvas.height = imageBitmap.height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
