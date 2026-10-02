@@ -1,0 +1,16 @@
+# Rust / Tauri 构建产物
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# 大体积二进制：ffmpeg 不进仓库（GitHub 单文件限 100MB）
+# 从 Release 资产下载 ffmpeg-win64.zip，解压放到 src-tauri/bin/ffmpeg.exe 后再构建
+src-tauri/bin/*.exe
+
+# Node
+node_modules/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.log

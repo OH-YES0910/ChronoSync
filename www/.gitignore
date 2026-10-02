@@ -1,0 +1,11 @@
+﻿# 开发临时文件
+_*.js
+_*.tmp.*
+*.log
+
+# 依赖（paddleocr 包的开发依赖，运行时只用打包好的 paddleocr.mjs）
+ocr/paddleocr/node_modules/
+
+# 系统
+.DS_Store
+Thumbs.db

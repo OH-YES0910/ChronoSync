@@ -1,0 +1,629 @@
+// 原生视频导出：调用打包的 ffmpeg.exe（多输入对比合成，硬件编码器优先，自动回落 libx264）
+use std::io::{BufRead as _, BufWriter, Write as _};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Instant;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+
+// 隐藏子进程的终端窗口：ffmpeg.exe / explorer 可能弹出黑色控制台
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 给子进程加 CREATE_NO_WINDOW（仅 Windows 有效），隐藏弹出的终端窗口
+fn hide_console(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[derive(Serialize)]
+pub struct ExportResult {
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub elapsed_ms: u64,
+    pub path: String,
+    #[serde(default)]
+    pub engine: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputSeg {
+    pub path: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    /// 相对输出时间轴的起始延时（秒）。>=0 表示该路视频在前 delay 秒内不显示（黑场）。
+    /// 用于同帧对比的 offset 对齐：不同视频按各自偏移错开。缺省为 0（对齐片段对比行为）。
+    #[serde(default)]
+    pub delay_sec: f64,
+}
+
+// ===== 上传文件持久化：分块写入临时目录，供原生导出直接读盘 =====
+
+fn uploads_dir() -> PathBuf {
+    let dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ChronoSyncNative")
+        .join("uploads");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn cleanup_stale_uploads() {
+    let dir = uploads_dir();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        for e in entries.flatten() {
+            if let Ok(meta) = e.metadata() {
+                let modified = meta.modified().unwrap_or(std::time::SystemTime::now());
+                if modified < cutoff {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn persist_file_begin(file_name: String) -> Result<String, String> {
+    let safe: String = file_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = uploads_dir().join(format!("{}_{}", ts, safe));
+    std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn persist_file_append(path: String, data_b64: String) -> Result<(), String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|e| e.to_string())?;
+    let f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn persist_file_end(path: String) -> Result<(), String> {
+    std::fs::metadata(&path).map_err(|e| e.to_string()).map(|_| ())
+}
+
+// ===== 保存位置 / 打开文件夹 =====
+
+#[tauri::command]
+pub async fn pick_save_location(_app: tauri::AppHandle, default_name: String) -> Result<Option<String>, String> {
+    // 用 rfd 官方异步 API（AsyncFileDialog）：内部在独立线程 + STA + 消息泵里跑 IFileDialog，
+    // 之前的 spawn_blocking + 同步 save_file() 在线程池线程缺消息泵 → 对话框挂死不出现。
+    let mut dlg = rfd::AsyncFileDialog::new();
+    if let Some(dir) = dirs::download_dir() {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg = dlg.set_file_name(&default_name).add_filter("MP4 视频", &["mp4"]);
+    let picked = dlg.save_file().await;
+    Ok(picked.map(|f| f.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("explorer");
+    cmd.arg(format!("/select,{path}"));
+    hide_console(&mut cmd);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+// ===== ffmpeg 多输入合成导出 =====
+
+fn resolve_ffmpeg(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    if let Ok(dir) = app.path().resource_dir() {
+        let p = dir.join("bin").join("ffmpeg.exe");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("bin").join("ffmpeg.exe");
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+    }
+    let mut probe_cmd = std::process::Command::new("ffmpeg");
+    probe_cmd.arg("-version");
+    hide_console(&mut probe_cmd);
+    if let Ok(out) = probe_cmd.output() {
+        if out.status.success() {
+            return Ok(PathBuf::from("ffmpeg"));
+        }
+    }
+    Err("未找到 ffmpeg.exe".into())
+}
+
+fn probe_hw_encoders(ff: &PathBuf) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut cmd = std::process::Command::new(ff);
+    cmd.args(["-hide_banner", "-encoders"]);
+    hide_console(&mut cmd);
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let list = String::from_utf8_lossy(&out.stdout);
+            for name in ["h264_qsv", "h264_nvenc", "h264_amf"] {
+                if list.contains(name) {
+                    found.push(name.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+fn probe_source_size(ff: &PathBuf, input: &str) -> Option<(u32, u32)> {
+    let mut cmd = std::process::Command::new(ff);
+    cmd.args(["-hide_banner", "-i", input]);
+    hide_console(&mut cmd);
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    for part in text.split(',') {
+        let p = part.trim();
+        if p.contains('x') && p.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let dims: Vec<&str> = p.split_whitespace().last()?.split('x').collect();
+            if dims.len() == 2 {
+                if let (Ok(w), Ok(h)) = (dims[0].parse::<u32>(), dims[1].parse::<u32>()) {
+                    if w > 0 && h > 0 {
+                        return Some((w, h));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// filter_complex：每路 trim→延时可选→缩放到单元格→统一帧率，再按布局拼合
+// delays：每路相对输出时间轴的起始延时（秒）；有延时的一路在前面补齐黑场，实现 offset 对齐
+fn build_filter(n: usize, layout: &str, cw: u32, ch: u32, fps: u32, durs: &[f64], delays: &[f64]) -> Result<String, String> {
+    if n < 2 || n > 4 {
+        return Err(format!("不支持的视频数量: {n}（支持 2~4）"));
+    }
+    let mut chains = Vec::new();
+    for k in 0..n {
+        let mut chain = format!("[{k}:v]trim=end={:.3},setpts=PTS-STARTPTS", durs[k]);
+        // 有延时：先 setpts 推进时间轴，再在延时区间填充黑场
+        // 用 color=0x000000@0（RGBA 十六进制）兼容所有 ffmpeg 版本（含旧版 wasm），
+        // 旧版不接受 color=black 命名颜色
+        if delays[k] > 0.0 {
+            chain.push_str(&format!(
+                ",setpts=PTS+{:.3}/TB,tpad=start_duration={:.3}:color=0x000000@0",
+                delays[k], delays[k]
+            ));
+        }
+        chain.push_str(&format!(",scale={cw}:{ch},setsar=1,fps={fps},format=yuv420p[{k}]"));
+        chains.push(chain);
+    }
+    let ins: String = (0..n).map(|k| format!("[{k}]")).collect();
+    let compose = match layout {
+        "horizontal" => format!("{ins}hstack=inputs={n}[vout]"),
+        "top1-bottom2" if n == 3 => {
+            format!("{ins}xstack=inputs=3:layout={}_0|0_{}|{}_{}:fill=black[vout]", cw / 2, ch, cw, ch)
+        }
+        "top2-bottom1" if n == 3 => {
+            format!("{ins}xstack=inputs=3:layout=0_0|{}_0|{}/2_{}:fill=black[vout]", cw, cw / 2, ch)
+        }
+        "grid-4" if n == 4 => {
+            format!("{ins}xstack=inputs=4:layout=0_0|{cw}_0|0_{ch}|{cw}_{ch}:fill=black[vout]")
+        }
+        _ => format!("{ins}vstack=inputs={n}[vout]"),
+    };
+    Ok(format!("{};{}", chains.join(";"), compose))
+}
+
+// 最终画布尺寸（与网页版几何一致）
+fn canvas_size(layout: &str, n: usize, cw: u32, ch: u32) -> (u32, u32) {
+    match layout {
+        "horizontal" => (cw * n as u32, ch),
+        "top1-bottom2" | "top2-bottom1" if n == 3 => (cw * 2, ch * 2),
+        "grid-4" if n == 4 => (cw * 2, ch * 2),
+        _ => (cw, ch * n as u32),
+    }
+}
+
+#[tauri::command]
+pub async fn export_video_native(
+    app: tauri::AppHandle,
+    inputs: Vec<InputSeg>,
+    layout: String,
+    target_height: u32,
+    target_fps: u32,
+    bitrate_bps: u32,
+    output_path: Option<String>,
+) -> Result<ExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ffmpeg_export(app, inputs, &layout, target_height, target_fps, bitrate_bps, output_path)
+    })
+    .await
+    .map_err(|e| format!("导出线程失败: {e}"))?
+}
+
+fn ffmpeg_export(
+    app: tauri::AppHandle,
+    inputs: Vec<InputSeg>,
+    layout: &str,
+    target_height: u32,
+    target_fps: u32,
+    bitrate_bps: u32,
+    output_path: Option<String>,
+) -> Result<ExportResult, String> {
+    let started = Instant::now();
+    let n = inputs.len();
+    if n < 2 || n > 4 {
+        return Err(format!("需要 2~4 个视频，收到 {n} 个"));
+    }
+    for seg in &inputs {
+        if seg.end_sec <= seg.start_sec {
+            return Err("存在无效的片段范围".into());
+        }
+    }
+    let ff = resolve_ffmpeg(&app)?;
+
+    // 输出路径：前端已选则用之；否则下载文件夹默认名
+    let out_path = match output_path {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => {
+            let stem = std::path::Path::new(&inputs[0].path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "video".into());
+            let date = today_string();
+            dirs::download_dir()
+                .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+                .join(format!("片段对比_{}_{}.mp4", stem, date))
+        }
+    };
+
+    // 单元格尺寸基于第一个输入源分辨率
+    let (src_w, src_h) = probe_source_size(&ff, &inputs[0].path).unwrap_or((1920, 1080));
+    let scale = (target_height as f64 / src_h as f64).min(1.0);
+    let mut cw = ((src_w as f64 * scale).round() as u32) & !1;
+    let mut ch = ((src_h as f64 * scale).round() as u32) & !1;
+    if cw < 2 {
+        cw = 2;
+    }
+    if ch < 2 {
+        ch = 2;
+    }
+
+    let durs: Vec<f64> = inputs.iter().map(|s| s.end_sec - s.start_sec).collect();
+    let delays: Vec<f64> = inputs.iter().map(|s| s.delay_sec.max(0.0)).collect();
+    let max_dur = durs.iter().cloned().fold(0.0_f64, f64::max);
+    let max_delay = delays.iter().cloned().fold(0.0_f64, f64::max);
+    // 输出总时长：最长片段 + 最大起始延时（延时的一路前面凑黑场）
+    let out_dur = max_dur + max_delay;
+    let total = (out_dur * target_fps as f64).ceil().max(1.0) as u32;
+    let kbps = (bitrate_bps / 1000).max(500);
+
+    let filter = build_filter(n, layout, cw, ch, target_fps, &durs, &delays)?;
+    let (out_w, out_h) = canvas_size(layout, n, cw, ch);
+
+    // 编码器候选：硬件优先，libx264 兜底
+    let mut candidates = probe_hw_encoders(&ff);
+    candidates.push("libx264".into());
+
+    let mut last_err = String::new();
+    for enc in &candidates {
+        let _ = std::fs::remove_file(&out_path);
+        let mut cmd = std::process::Command::new(&ff);
+        cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error");
+        for seg in &inputs {
+            cmd.args(["-ss", &format!("{:.3}", seg.start_sec)]);
+            cmd.args(["-i", &seg.path]);
+        }
+        cmd.args(["-filter_complex", &filter]);
+        cmd.args(["-map", "[vout]"]);
+        match enc.as_str() {
+            "libx264" => {
+                cmd.args(["-preset", "veryfast", "-crf", "18"]);
+            }
+            _ => {}
+        }
+        cmd.args([
+            "-b:v",
+            &format!("{}k", kbps),
+            "-maxrate",
+            &format!("{}k", kbps * 2),
+            "-bufsize",
+            &format!("{}k", kbps * 4),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ])
+        .arg(&out_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        hide_console(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+
+        // 进度：解析 -progress pipe:1 的 frame=N 行
+        if let Some(stdout) = child.stdout.take() {
+            let app2 = app.clone();
+            let reader = std::io::BufReader::new(stdout);
+            let mut last_emit = Instant::now();
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(v) = line.strip_prefix("frame=") {
+                    if let Ok(done) = v.trim().parse::<u32>() {
+                        if last_emit.elapsed().as_millis() > 120 {
+                            last_emit = Instant::now();
+                            let pct = ((done as f64 / total as f64) * 100.0).min(99.0) as u8;
+                            let _ = app2.emit(
+                                "export-progress",
+                                serde_json::json!({"stage": "encode", "pct": pct, "frames": done, "total": total}),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if output.status.success() {
+            let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            let _ = app.emit(
+                "export-progress",
+                serde_json::json!({"stage": "encode", "pct": 100, "frames": total, "total": total}),
+            );
+            return Ok(ExportResult {
+                size,
+                width: out_w,
+                height: out_h,
+                frames: total,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                path: out_path.to_string_lossy().to_string(),
+                engine: if enc == "libx264" { "FFmpeg libx264软编".into() } else { format!("FFmpeg {enc}硬编") },
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // 保留完整 stderr 便于定位（截断防刷屏）
+        let full = stderr.lines().collect::<Vec<_>>().join(" | ");
+        last_err = format!(
+            "{enc} 失败: {}",
+            if full.len() > 600 { format!("{}…", &full[..600]) } else { full }
+        );
+    }
+
+    Err(if last_err.is_empty() { "导出失败".into() } else { last_err })
+}
+
+// ===== FFmpeg 帧提取（速度曲线扫描用）=====
+
+fn speed_frames_dir() -> PathBuf {
+    let dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ChronoSyncNative")
+        .join("speed_frames");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// 清理速度帧缓存目录
+#[tauri::command]
+pub fn cleanup_speed_frames() -> Result<(), String> {
+    let dir = speed_frames_dir();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// 返回速度帧缓存目录路径
+#[tauri::command]
+pub fn get_speed_frames_dir() -> Result<String, String> {
+    Ok(speed_frames_dir().to_string_lossy().to_string())
+}
+
+/// 批量提取帧：一次性从视频中提取多个时间戳的帧，保存为 PNG。
+/// 使用硬件加速（自动选择）和多线程解码，比逐帧调用快 N 倍。
+/// 返回 "ok" 或错误信息。
+#[tauri::command]
+pub fn extract_speed_frames_batch(
+    video_path: String,
+    timestamps: Vec<f64>,
+    prefix: String,
+) -> Result<String, String> {
+    if timestamps.is_empty() {
+        return Err("empty timestamps".into());
+    }
+
+    let ffmpeg = find_ffmpeg().ok_or_else(|| "未找到 ffmpeg.exe".to_string())?;
+
+    let out_dir = speed_frames_dir();
+
+    // 构建 select 表达式
+    let select_parts: Vec<String> = timestamps.iter().map(|ts| {
+        format!("between(t,{:.3},{:.3})", ts - 0.01, ts + 0.01)
+    }).collect();
+    let select_expr = select_parts.join("+");
+
+    // 方案1：硬件加速 + 多线程
+    let hwaccels = ["d3d12va", "d3d11va", "dxva2", "qsv", "cuda", "vaapi"];
+    for hwaccel in &hwaccels {
+        let output = std::process::Command::new(&ffmpeg)
+            .args([
+                "-hwaccel", hwaccel,
+                "-hwaccel_output_format", "nv12",
+                "-threads", "0",
+                "-i", &video_path,
+                "-vf", &format!("select='{select_expr}'"),
+                "-vsync", "vfr",
+                "-f", "image2",
+                "-y",
+                &format!("{}/{}_%04d.png", out_dir.to_string_lossy(), prefix),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        if let Ok(out) = output {
+            if out.status.success() {
+                let expected = timestamps.len();
+                let actual = count_output_files(&out_dir, &prefix);
+                if actual == expected {
+                    return Ok("ok".into());
+                }
+            }
+        }
+    }
+
+    // 方案2：纯软解 + 多线程
+    let output = std::process::Command::new(&ffmpeg)
+        .args([
+            "-threads", "0",
+            "-i", &video_path,
+            "-vf", &format!("select='{select_expr}'"),
+            "-vsync", "vfr",
+            "-f", "image2",
+            "-y",
+            &format!("{}/{}_%04d.png", out_dir.to_string_lossy(), prefix),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+    if output.status.success() {
+        let expected = timestamps.len();
+        let actual = count_output_files(&out_dir, &prefix);
+        if actual == expected {
+            return Ok("ok".into());
+        }
+    }
+
+    // 方案3：回落 - 逐帧提取
+    extract_speed_frames_fallback(&ffmpeg, &video_path, &timestamps, &prefix, &out_dir)
+}
+
+/// 统计输出文件数量
+fn count_output_files(out_dir: &PathBuf, prefix: &str) -> usize {
+    std::fs::read_dir(out_dir)
+        .map(|entries| {
+            entries.filter_map(|e| e.ok())
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.starts_with(&format!("{prefix}_")) && name.ends_with(".png")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 回落方案：逐帧提取
+fn extract_speed_frames_fallback(
+    ffmpeg: &PathBuf,
+    video_path: &str,
+    timestamps: &[f64],
+    prefix: &str,
+    out_dir: &PathBuf,
+) -> Result<String, String> {
+    for (i, ts) in timestamps.iter().enumerate() {
+        let out_file = out_dir.join(format!("{}_{:04}.png", prefix, i + 1));
+        let output = std::process::Command::new(ffmpeg)
+            .args([
+                "-ss",
+                &format!("{ts:.3}"),
+                "-i",
+                video_path,
+                "-vframes",
+                "1",
+                "-f",
+                "image2",
+                "-y",
+                &out_file.to_string_lossy(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+        if !output.status.success() || !out_file.exists() {
+            return Err(format!("ffmpeg frame {} failed at t={:.3}", i, ts));
+        }
+    }
+    Ok("ok".into())
+}
+
+/// 多路径查找 ffmpeg.exe：
+/// 1. 当前 exe 同目录（NSIS 安装包：`C:\Program Files\ChronoSync\chronosync-native.exe` + ffmpeg.exe）
+/// 2. src-tauri/bin（开发模式）
+/// 3. PATH 环境变量中的 ffmpeg
+fn find_ffmpeg() -> Option<PathBuf> {
+    let candidates = [
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe"))),
+        Some(PathBuf::from("ffmpeg.exe")),
+    ];
+    for c in candidates.iter().flatten() {
+        if c.exists() { return Some(c.clone()); }
+    }
+    // 系统 PATH 查找
+    if let Ok(paths) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join("ffmpeg.exe");
+            if p.exists() { return Some(p); }
+        }
+    }
+    None
+}
+
+fn today_string() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let days = dur.as_secs() as i64 / 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}

@@ -25,7 +25,7 @@ class OCREngine {
       this.updateProgress('OCR 引擎就绪');
       return true;
     } catch (error) {
-      console.error('OCR 初始化失败:', error);
+      console.warn('OCR 初始化失败，使用降级方案:', error);
       // 降级到图像处理方案
       this.isReady = true;
       return true;

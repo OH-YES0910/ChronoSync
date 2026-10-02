@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';">
+  <title>ChronoSync</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⏱️</text></svg>">
+  <link rel="stylesheet" href="style.css?v=154">
+</head>
+<body>
+  <div class="app">
+    <!-- ===== 主页 ===== -->
+    <div class="page active" id="page-home">
+      <header class="home-header">
+        <div class="home-brand">
+          <span class="brand-icon" aria-hidden="true">⏱️</span>
+          <h1>ChronoSync<span class="version-tag">v2.0</span></h1>
+        </div>
+      </header>
+
+      <main class="module-grid" role="main">
+        <button type="button" class="module-card" aria-label="进入 同帧对比" onclick="enterModule('chronosync')">
+          <div class="module-icon" aria-hidden="true">⏱️</div>
+          <h2>同帧对比</h2>
+          <p class="module-desc">自动帧提取 · 自动对齐 · 逐帧对比</p>
+          <span class="module-arrow" aria-hidden="true">→</span>
+        </button>
+
+        <button type="button" class="module-card" aria-label="进入 片段对比" onclick="enterModule('speedscope')">
+          <div class="module-icon" aria-hidden="true">📊</div>
+          <h2>片段对比</h2>
+          <p class="module-desc">路程范围 · 逐帧对比 · 用时统计 · 速度曲线</p>
+          <span class="module-arrow" aria-hidden="true">→</span>
+        </button>
+      </main>
+    </div>
+
+    <!-- ===== 同帧对比 工具页 ===== -->
+    <div class="page" id="page-chronosync">
+      <header class="tool-header">
+        <button class="back-btn" onclick="confirmExit('chronosync')" aria-label="返回主页">← 返回主页</button>
+        <div>
+          <h1>同帧对比</h1>
+          <p class="subtitle">自动帧提取 · 自动对齐 · 逐帧对比</p>
+        </div>
+      </header>
+
+      <main>
+        <!-- 步骤1: 上传视频 -->
+        <section class="step" id="step1" aria-labelledby="step1-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">1</span>
+            <h2 id="step1-heading">上传视频</h2>
+          </div>
+          
+          <div class="upload-area" id="uploadArea" role="region" aria-label="视频上传区域">
+            <label for="fileInput" class="sr-only">选择视频文件</label>
+            <input type="file" id="fileInput" accept="video/*" multiple hidden>
+            <div class="upload-placeholder">
+              <span class="upload-icon" aria-hidden="true">📁</span>
+              <p>拖放视频文件到此处，或点击选择</p>
+              <p class="upload-hint">支持 MP4, WebM, MOV 等格式 · 最多选择 4 个视频</p>
+            </div>
+          </div>
+          
+          <div class="video-list" id="videoList" role="list" aria-label="已上传视频"></div>
+          
+          <button class="btn btn-primary" id="nextBtn1" disabled onclick="goToStep(2)">
+            下一步：框选计时器
+          </button>
+        </section>
+
+        <!-- 步骤2: 框选计时器区域 -->
+        <section class="step hidden" id="step2" aria-labelledby="step2-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">2</span>
+            <h2 id="step2-heading">框选计时器区域</h2>
+            <button class="btn btn-secondary step-header-actions" onclick="goToStep(1)">← 重新上传</button>
+            <button class="btn-action" onclick="autoDetectAll()">🔍 自动识别</button>
+          </div>
+          
+          <p class="hint">手动框选跑图视频中的计时器。点击「自动识别」可自动检测计时器区域，也可手动拖拽调整。注意避开上方的速度表，只框选计时器数字部分（右上角红/土黄色背景+白色数字）</p>
+          
+          <div class="region-panels" id="regionPanels" role="region" aria-label="计时器区域配置"></div>
+          
+          <button class="btn btn-primary" id="nextBtn2" disabled onclick="goToStep(3)">
+            开始分析
+          </button>
+        </section>
+
+        <!-- 步骤3: 分析+对比 -->
+        <section class="step hidden" id="step3" aria-labelledby="step3-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">3</span>
+            <h2 id="step3-heading">同步对比</h2>
+            <button class="btn btn-secondary step-header-actions" onclick="goToStep(2)">← 重新配置</button>
+          </div>
+          
+          <div id="analysisResult" role="region" aria-label="分析结果" aria-live="polite"></div>
+          
+          <div id="comparisonArea" role="region" aria-label="对比区域"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- ===== 片段对比 工具页 ===== -->
+    <div class="page" id="page-speedscope">
+      <header class="tool-header">
+        <button class="back-btn" onclick="confirmExit('speedscope')" aria-label="返回主页">← 返回主页</button>
+        <div>
+          <h1>片段对比</h1>
+          <p class="subtitle">路程范围 · 逐帧对比 · 用时统计 · 速度曲线</p>
+        </div>
+      </header>
+
+      <main>
+        <!-- 步骤1: 上传视频 -->
+        <section class="step" id="ss-step1" aria-labelledby="ss-step1-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">1</span>
+            <h2 id="ss-step1-heading">上传视频</h2>
+          </div>
+          
+          <div class="upload-area" id="ss-uploadArea" role="region" aria-label="视频上传区域">
+            <label for="ss-fileInput" class="sr-only">选择视频文件</label>
+            <input type="file" id="ss-fileInput" accept="video/*" multiple hidden>
+            <div class="upload-placeholder">
+              <span class="upload-icon" aria-hidden="true">📁</span>
+              <p>拖放视频文件到此处，或点击选择</p>
+              <p class="upload-hint">支持 MP4, WebM, MOV 等格式 · 至少选择2个视频，最多4个</p>
+            </div>
+          </div>
+          
+          <div class="video-list" id="ss-videoList" role="list" aria-label="已上传视频"></div>
+          
+          <button class="btn btn-primary" id="ss-nextBtn1" disabled onclick="ssGoToStep(2)">
+            下一步：配置区域
+          </button>
+        </section>
+
+        <!-- 步骤2: 配置区域和路程范围 -->
+        <section class="step hidden" id="ss-step2" aria-labelledby="ss-step2-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">2</span>
+            <h2 id="ss-step2-heading">配置区域</h2>
+            <button class="btn btn-secondary step-header-actions" onclick="ssGoToStep(1)">← 重新上传</button>
+          </div>
+          
+          <p class="hint">设置路程范围，并在每个视频上框选3个区域：路程百分比、计时器、速度表。拖动选择框调整位置和大小。</p>
+          
+          <!-- 路程范围输入（醒目双卡片） -->
+          <div class="ss-range-cards" role="group" aria-label="路程范围设置">
+            <div class="ss-range-card">
+              <span class="ss-range-card-label">起点</span>
+              <div class="ss-range-card-input">
+                <input type="number" id="ss-rangeStart" value="0" min="0" max="100" aria-label="起始百分比">
+                <span class="ss-range-card-unit">%</span>
+              </div>
+            </div>
+            <div class="ss-range-card-sep">→</div>
+            <div class="ss-range-card">
+              <span class="ss-range-card-label">终点</span>
+              <div class="ss-range-card-input">
+                <input type="number" id="ss-rangeEnd" value="100" min="0" max="100" aria-label="结束百分比">
+                <span class="ss-range-card-unit">%</span>
+              </div>
+            </div>
+          </div>
+          
+          <div class="region-panels" id="ss-regionPanels" role="region" aria-label="区域配置"></div>
+          
+          <button class="btn btn-primary" id="ss-nextBtn2" disabled onclick="ssGoToStep(3)">
+            开始分析
+          </button>
+        </section>
+
+        <!-- 步骤3: 片段对比结果 -->
+        <section class="step hidden" id="ss-step3" aria-labelledby="ss-step3-heading">
+          <div class="step-header">
+            <span class="step-number" aria-hidden="true">3</span>
+            <h2 id="ss-step3-heading">片段对比</h2>
+            <button class="btn btn-secondary step-header-actions" onclick="ssGoToStep(2)">← 重新配置</button>
+          </div>
+          
+          <div id="ss-analysisResult" role="region" aria-label="分析结果" aria-live="polite"></div>
+          
+          <!-- 片段对比区域 -->
+          <div class="ss-segment-compare hidden" id="ss-segmentCompare" role="region" aria-label="视频对比"></div>
+          
+          <!-- 播放控制 -->
+          <div class="ss-segment-nav hidden" id="ss-segmentNav">
+            <button class="ss-nav-btn" id="ssPlayBtn" onclick="ssSegmentTogglePlay()" aria-label="播放/暂停">▶ 播放</button>
+            <input type="range" id="ss-segSeekSlider" min="0" max="1000" value="0" step="1"
+                   class="ss-seg-seek-slider"
+                   oninput="ssSegmentSeek(this.value)" aria-label="播放进度">
+            <span id="ss-segTimeDisplay" class="ss-seg-time-display">0.0s</span>
+          </div>
+
+          <!-- 速度曲线扫描设置（采样率 + 单位切换） -->
+          <div class="ss-scan-settings hidden" id="ssScanSettings">
+            <span class="ss-settings-label">扫描设置</span>
+            <div class="ss-unit-inline">
+              <span class="ss-unit-label">单位</span>
+              <button class="ss-unit-inline-btn active" data-unit="kmh" onclick="ssSetSpeedUnit('kmh')">KM/H</button>
+              <button class="ss-unit-inline-btn" data-unit="mph" onclick="ssSetSpeedUnit('mph')">MPH</button>
+            </div>
+            <div class="ss-sample-inline">
+              <label for="ssSampleRate">采样</label>
+              <input type="range" id="ssSampleRate" min="1" max="60" value="15" step="1">
+              <span id="ssSampleRateVal">每15帧</span>
+            </div>
+          </div>
+          
+          <!-- 用时统计面板 -->
+          <div class="ss-segment-stats hidden" id="ss-segmentStats" role="region" aria-label="用时统计"></div>
+          
+          <!-- 片段速度曲线 -->
+          <div class="ss-chart-container hidden" id="ss-segmentChartContainer" role="region" aria-label="速度曲线图表">
+            <!-- 速度曲线生成进度条 -->
+            <div id="ssSpeedCurveProgress" class="hidden" style="margin-bottom:0.75rem;">
+              <div class="progress-container">
+                <div class="progress-label" id="ssSpeedCurveLabel">正在生成速度曲线...</div>
+                <div class="progress-bar-track">
+                  <div class="progress-bar-fill" id="ssSpeedCurveFill" style="width:0%" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+                </div>
+              </div>
+            </div>
+            <div class="ss-chart-header">
+              <h3>速度曲线（片段范围）</h3>
+              <div class="ss-chart-legend" id="ss-chartLegend" role="img" aria-label="图表图例"></div>
+              <button class="btn btn-secondary ss-ocr-toggle-btn" id="ssOcrCorrectToggleBtn" onclick="ssToggleOcrCorrectPanel()">✏️ OCR纠错</button>
+            </div>
+            <div class="ss-chart-row">
+              <div class="ss-chart-main">
+                <canvas id="ss-speedChart" aria-label="速度曲线图表"></canvas>
+                <!-- 导出按钮组：放在图表下方，生成完前灰色禁用 -->
+                <div class="ss-chart-export-btns" id="ssChartExportBtns">
+                  <button class="btn btn-secondary ss-export-btn" id="ssExportTableBtn" disabled onclick="ssExportCSV()" title="导出为表格格式（CSV）">📊 导出表格</button>
+                  <button class="btn btn-secondary ss-export-btn" id="ssExportChartBtn" disabled onclick="ssExportChart()" title="导出为图表格式（SVG）">📈 导出图表</button>
+                  <button class="btn btn-secondary ss-export-btn" id="ssExportImageBtn" disabled onclick="ssExportPNG()" title="导出为图片格式（PNG）">🖼️ 导出图片</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 操作按钮 -->
+          <div class="ss-export-btns hidden">
+            <button class="btn btn-primary" id="ssGenSpeedCurveBtn" onclick="ssGenerateSpeedCurve()">📈 生成速度曲线</button>
+          </div>
+          <div class="ss-export-btns hidden" id="ssExportBtns">
+            <button class="btn btn-secondary" onclick="ssExportCSV()">📊 导出CSV</button>
+            <button class="btn btn-secondary" onclick="ssExportPNG()">🖼️ 导出图片</button>
+          </div>
+
+          <!-- 视频导出设置（与同帧对比一致：布局→顺序→滑块→按钮） -->
+          <div class="export-section hidden" id="ssExportVideoSection">
+            <h3>导出设置</h3>
+
+            <!-- 布局选择（与同帧对比一致，放最前面） -->
+            <div class="export-layout-grid" id="ssExportLayoutGrid"></div>
+
+            <!-- 视频顺序（放在布局调整下方） -->
+            <div class="export-order">
+              <label>视频顺序（拖拽调整）:</label>
+              <div id="ssExportOrderList" class="export-order-list"></div>
+            </div>
+
+            <div class="export-sliders">
+              <div class="slider-row">
+                <label>分辨率</label>
+                <input type="range" id="ssExportRes" min="0" max="4" step="1" value="2">
+                <span class="slider-val" id="ssExportResVal">1080p</span>
+              </div>
+              <div class="slider-row">
+                <label>帧率</label>
+                <input type="range" id="ssExportFps" min="0" max="4" step="1" value="1">
+                <span class="slider-val" id="ssExportFpsVal">30fps</span>
+              </div>
+              <div class="slider-row">
+                <label>码率</label>
+                <div class="bitrate-btns" id="ssBitrateBtns">
+                  <button class="bitrate-btn" data-val="low">较低</button>
+                  <button class="bitrate-btn active" data-val="normal">正常</button>
+                  <button class="bitrate-btn" data-val="high">较高</button>
+                </div>
+              </div>
+              <div class="slider-row">
+                <label>格式</label>
+                <select id="ssExportFormat">
+                  <option value="mp4">MP4 (H.264)</option>
+                  <option value="webm">WebM (VP9)</option>
+                </select>
+              </div>
+            </div>
+
+            <button id="ssExportVideoBtn" onclick="ssExportVideo()">📹 导出视频</button>
+            
+            <div id="ssExportVideoProgress" class="export-progress hidden"></div>
+          </div>
+
+        </section>
+      </main>
+    </div>
+
+    <!-- ===== 自定义确认弹窗 ===== -->
+    <div class="modal-overlay hidden" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModal-title">
+      <div class="modal-box">
+        <div class="modal-icon" aria-hidden="true">⚠️</div>
+        <h3 class="modal-title" id="confirmModal-title">确认返回</h3>
+        <p class="modal-message">返回主页将清空当前所有数据，包括已上传的视频和识别结果。</p>
+        <p class="modal-submessage">确定要离开吗？</p>
+        <div class="modal-actions">
+          <button class="modal-btn modal-btn-cancel" onclick="closeModal()">取消</button>
+          <button class="modal-btn modal-btn-confirm" onclick="confirmExitAction()">确认离开</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== 通用错误提示弹窗 ===== -->
+    <div class="modal-overlay hidden" id="alertModal" role="alertdialog" aria-modal="true" aria-labelledby="alertModal-title">
+      <div class="modal-box">
+        <div class="modal-icon" id="alertIcon" aria-hidden="true">❌</div>
+        <h3 class="modal-title" id="alertModal-title">出错了</h3>
+        <p class="modal-message" id="alertMessage"></p>
+        <div class="modal-actions">
+          <button class="modal-btn modal-btn-confirm" onclick="closeAlert()">知道了</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== OCR 纠错浮窗（默认隐藏，按钮唤起，可拖拽） ===== -->
+  <div class="ss-ocr-correct-panel hidden" id="ssOcrCorrectPanel" role="dialog" aria-label="OCR 纠错">
+    <div class="ss-ocr-correct-header" id="ssOcrCorrectDragHandle">
+      <span class="ss-ocr-correct-title">✏️ OCR纠错</span>
+      <button class="ss-ocr-correct-close" onclick="ssToggleOcrCorrectPanel()" aria-label="关闭">×</button>
+    </div>
+    <div class="ss-ocr-correct-toolbar">
+      <div class="ss-ocr-correct-tabs" role="tablist">
+        <button class="bitrate-btn active" data-tab="speed" onclick="ssSetOcrCorrectTab('speed')">速度</button>
+        <button class="bitrate-btn" data-tab="timer" onclick="ssSetOcrCorrectTab('timer')">计时器</button>
+      </div>
+      <label for="ssOcrCorrectVideoSelect">显示视频</label>
+      <select id="ssOcrCorrectVideoSelect" onchange="ssRenderOcrCorrectTable()"></select>
+    </div>
+    <div class="ss-ocr-correct-body" id="ssOcrCorrectTable"></div>
+  </div>
+
+  <script src="./ocr/opencv.js"></script>
+  <script type="module" src="./ocr/paddleocr-loader.mjs"></script>
+  <script src="./ffmpeg/ffmpeg.js"></script>
+  <script src="app.js?v=155"></script>
+  <script src="native-window.js?v=3"></script>
+</body>
+</html>

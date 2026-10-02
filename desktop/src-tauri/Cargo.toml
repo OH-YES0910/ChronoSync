@@ -1,0 +1,23 @@
+[package]
+name = "chronosync-native"
+version = "1.0.0"
+description = "ChronoSync - 狂野飙车9 自动化同帧对比工具"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+base64 = "0.22"
+dirs = "5"
+rfd = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = "s"

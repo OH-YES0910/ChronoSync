@@ -1,17 +1,40 @@
-﻿node_modules/
+# ===== 通用 =====
+*.log
+.DS_Store
+Thumbs.db
+_*.js
+_*.tmp.*
 
-# Android
-ChronoSync.Android/.gradle/
-ChronoSync.Android/app/build/
-ChronoSync.Android/build/
-ChronoSync.Android/local.properties
+# ===== www（网页）=====
+www/node_modules/
 
-# Windows
-ChronoSync.Windows/bin/
-ChronoSync.Windows/obj/
+# ===== desktop（Tauri / Rust）=====
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
+# 大体积 ffmpeg 不入库：从 Release 资产 ffmpeg-win64.zip 获取，
+# 解压放置到 desktop/src-tauri/bin/ffmpeg.exe 后再构建
+desktop/src-tauri/bin/*.exe
 
-# IDE
+# ===== android =====
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/captures/
+android/externalNativeBuild/
+android/cxx/
+# 签名文件（机密，不入库）
+android/keystore.properties
+android/*.jks
+android/*.keystore
+*.jks
+*.keystore
+keystore.properties
+
+# ===== IDE =====
 .vs/
 .vscode/
-*.suo
-*.user
+.idea/

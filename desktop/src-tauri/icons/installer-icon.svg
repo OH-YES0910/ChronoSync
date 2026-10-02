@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bgGrad" cx="50%" cy="40%" r="68%">
+      <stop offset="0%" stop-color="#412573"/>
+      <stop offset="55%" stop-color="#2a1a4a"/>
+      <stop offset="100%" stop-color="#1a0f30"/>
+    </radialGradient>
+    <linearGradient id="topFace" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6a49b5"/>
+      <stop offset="100%" stop-color="#4a2a8a"/>
+    </linearGradient>
+    <linearGradient id="frontFace" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b2378"/>
+      <stop offset="100%" stop-color="#241547"/>
+    </linearGradient>
+    <linearGradient id="sideFace" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c1a5c"/>
+      <stop offset="100%" stop-color="#1a0f38"/>
+    </linearGradient>
+    <linearGradient id="lidGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7a55c5"/>
+      <stop offset="100%" stop-color="#5a3aa0"/>
+    </linearGradient>
+    <linearGradient id="btnGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff5a9e"/>
+      <stop offset="100%" stop-color="#e0176f"/>
+    </linearGradient>
+    <linearGradient id="btnRing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#ffb8d6"/>
+    </linearGradient>
+    <linearGradient id="checkGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3fdc8c"/>
+      <stop offset="100%" stop-color="#1fa05c"/>
+    </linearGradient>
+    <radialGradient id="gloss" cx="50%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="220%">
+      <feDropShadow dx="0" dy="30" stdDeviation="34" flood-color="#0a0516" flood-opacity="0.55"/>
+    </filter>
+    <filter id="softShadow" x="-40%" y="-40%" width="180%" height="220%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0a0516" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+
+  <rect x="52" y="52" width="920" height="920" rx="208" fill="url(#bgGrad)"/>
+  <rect x="52" y="52" width="920" height="920" rx="208" fill="url(#gloss)" opacity="0.3"/>
+
+  <ellipse cx="512" cy="742" rx="300" ry="52" fill="#0a0516" opacity="0.4" filter="url(#softShadow)"/>
+
+  <!-- 等距 3D 包装箱 -->
+  <g filter="url(#shadow)">
+    <path d="M 512 200 L 716 300 L 512 400 L 308 300 Z" fill="url(#topFace)"/>
+    <path d="M 308 300 L 512 400 L 512 752 L 308 652 Z" fill="url(#sideFace)"/>
+    <path d="M 512 400 L 716 300 L 716 652 L 512 752 Z" fill="url(#frontFace)"/>
+    <path d="M 512 400 L 512 752" stroke="#ffffff" stroke-opacity="0.08" stroke-width="8"/>
+    <path d="M 512 214 L 700 306 L 512 398 L 324 306 Z" fill="#ffffff" opacity="0.07"/>
+  </g>
+
+  <!-- 打开的翻盖（V形） -->
+  <g filter="url(#softShadow)">
+    <path d="M 512 200 L 700 300 L 760 240 L 556 132 Z" fill="url(#lidGrad)"/>
+    <path d="M 512 200 L 324 300 L 264 240 L 468 132 Z" fill="#5a3aa0"/>
+    <path d="M 264 240 L 324 300 L 512 400 L 700 300 L 760 240 L 512 196 Z" fill="#1a0f38"/>
+    <path d="M 556 136 L 742 246 L 700 296 L 520 192 Z" fill="#ffffff" opacity="0.1"/>
+  </g>
+
+  <!-- 安装箭头（大圆按钮，居中上） -->
+  <g filter="url(#shadow)">
+    <circle cx="512" cy="196" r="150" fill="url(#btnGrad)"/>
+    <circle cx="512" cy="196" r="150" fill="url(#gloss)" opacity="0.35"/>
+    <circle cx="512" cy="196" r="124" fill="none" stroke="url(#btnRing)" stroke-opacity="0.5" stroke-width="10"/>
+    <path d="M 460 168 L 564 168 L 512 236 Z" fill="#ffffff"/>
+    <rect x="496" y="108" width="32" height="96" rx="14" fill="#ffffff"/>
+  </g>
+
+  <!-- 安装成功对勾徽章 -->
+  <g filter="url(#shadow)">
+    <circle cx="640" cy="648" r="104" fill="url(#checkGrad)"/>
+    <circle cx="640" cy="648" r="104" fill="url(#gloss)" opacity="0.3"/>
+    <circle cx="640" cy="648" r="86" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="6"/>
+    <path d="M 598 656 L 630 688 L 692 620" fill="none" stroke="#ffffff" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
