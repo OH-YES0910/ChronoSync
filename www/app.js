@@ -1957,6 +1957,12 @@ async function exportVideo() {
   try {
     console.warn('[export] 走 wasm 兼容模式（原生导出不可用或已失败）');
     progressEl.textContent = '兼容模式导出中（原生不可用）...';
+    // 上面原生分支的 finally 在纯浏览器/原生失败回落时也会执行，已把 exporting
+    // 复位、按钮恢复；这里必须重新武装，否则抽帧循环 `if (!state.exporting) break`
+    // 第一轮就退出，报"未提取到帧"
+    state.exporting = true;
+    exportBtn.disabled = true;
+    exportBtn.textContent = '⏳ 导出中...';
     // 目标分辨率基于源视频高度
     const baseVideoEl = document.getElementById(`syncvideo-${validVideos[0].id}`);
     if (!baseVideoEl || !baseVideoEl.videoWidth) throw new Error('同步视频未加载');
@@ -4671,7 +4677,8 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), 30000))
     ]);
 
-    const workersPerVideo = Math.max(1, Math.floor(8 / scanJobs.length));
+    // 每视频 worker 视频元素封顶 2：多视频并行时解码会话过多会耗尽浏览器解码器（大量 seek 后停滞）
+    const workersPerVideo = Math.min(2, Math.max(1, Math.floor(8 / scanJobs.length)));
     const workers = [];
     for (let w = 0; w < workersPerVideo; w++) {
       const wv = document.createElement('video');
@@ -4698,7 +4705,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
   }
 
   try {
-  const workersPerVideo = Math.max(1, Math.floor(8 / scanJobs.length));
+  const workersPerVideo = Math.min(2, Math.max(1, Math.floor(8 / scanJobs.length)));
   const maxSteps = Math.max(...allJobState.map(j => j.frameNumbers.length));
   for (let step = 0; step < maxSteps; step += workersPerVideo) {
     checkAbort();
@@ -6529,18 +6536,80 @@ function ssOpenExportVideo() {
   }
 }
 
+// OCR 单次推理超时：正常一次 predict 数十~数百 ms，超时视为底层挂死（WebGPU device 挂起 / worker 卡死）。
+// 三层自愈：①worker 单实例超时→终止重建；②累计超时→弃池回退主线程；③主线程连续超时→强制降级 wasm 重建。
+const OCR_PREDICT_TIMEOUT_MS = 25000;
+let ssOcrTimeoutStreak = 0;
+function ssWithTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(label + '超时(' + Math.round(ms / 1000) + 's，已跳过该帧)')), ms);
+    promise.then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
 async function ssPredictCanvas(canvas) {
-  // Worker 池：挑当前待处理最少的实例（并行度由 OCR_CONCURRENCY 与池大小对齐）
-  if (ssPPOCR.mode === 'worker' && ssPPOCR.workers.length > 0) {
-    const handle = ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
-    const bitmap = await createImageBitmap(canvas);
-    const id = handle.nextId++;
-    return new Promise((resolve, reject) => {
-      handle.pending.set(id, { resolve, reject });
-      handle.w.postMessage({ type: 'predict', id, bitmap }, [bitmap]);
-    });
+  try {
+    // Worker 池：挑当前待处理最少的实例（并行度由 OCR_CONCURRENCY 与池大小对齐）
+    if (ssPPOCR.mode === 'worker' && ssPPOCR.workers.length > 0) {
+      const handle = ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
+      const bitmap = await createImageBitmap(canvas);
+      const id = handle.nextId++;
+      const results = await ssWithTimeout(new Promise((resolve, reject) => {
+        handle.pending.set(id, { resolve, reject });
+        handle.w.postMessage({ type: 'predict', id, bitmap }, [bitmap]);
+      }), OCR_PREDICT_TIMEOUT_MS, 'OCR worker 推理');
+      ssOcrTimeoutStreak = 0;
+      return results;
+    }
+    const r = await ssWithTimeout(ssPPOCR.ocrInstance.predict(canvas), OCR_PREDICT_TIMEOUT_MS, 'OCR 推理');
+    ssOcrTimeoutStreak = 0;
+    return r;
+  } catch (e) {
+    const isTimeout = e && /超时/.test(String(e.message || e));
+    if (!isTimeout) throw e;
+    ssOcrTimeoutStreak++;
+    console.warn(`[PP-OCR] 推理超时（累计 ${ssOcrTimeoutStreak}），mode=${ssPPOCR.mode}`);
+
+    // ① worker 单实例挂死：终止并原地重建，挂在该实例上的任务全部放行（跳帧）
+    if (ssPPOCR.mode === 'worker' && ssPPOCR.workers.length > 0) {
+      const handle = ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
+      try { handle.w.terminate(); } catch (_) {}
+      for (const [, p] of handle.pending) { try { p.reject(new Error('OCR worker 已重启')); } catch (_) {} }
+      handle.pending.clear();
+      const idx = ssPPOCR.workers.indexOf(handle);
+      ssPPOCR.workers = ssPPOCR.workers.filter(h => h !== handle);
+      ssSpawnOcrWorker(ssPPOCR.lastOptions).then(h => {
+        if (idx >= 0 && idx <= ssPPOCR.workers.length) ssPPOCR.workers.splice(idx, 0, h);
+        else ssPPOCR.workers.push(h);
+        console.log('[PP-OCR] worker 实例已重建');
+      }).catch(err => console.warn('[PP-OCR] worker 重建失败:', err && err.message || err));
+    }
+
+    // ② 连续超时达到阈值：整个池/实例弃用，强制降级 wasm 重建（一次性）
+    const threshold = ssPPOCR.mode === 'worker' ? 4 : 2;
+    if (ssOcrTimeoutStreak >= threshold && !ssPPOCR.forcedWasm) {
+      ssPPOCR.forcedWasm = true;
+      console.warn('[PP-OCR] 连续推理超时，强制降级重建（backend=wasm）');
+      try { for (const h of ssPPOCR.workers) h.w.terminate(); } catch (_) {}
+      try { await ssPPOCR.ocrInstance?.release?.(); } catch (_) {}
+      ssPPOCR.workers = [];
+      ssPPOCR.ocrInstance = null;
+      ssPPOCR.ready = false;
+      ssPPOCR.mode = '';
+      ssPPOCR.initPromise = null;
+      const wasmOptions = Object.assign({}, ssPPOCR.lastOptions, {
+        ortOptions: { backend: 'wasm', wasmPaths: '/' }
+      });
+      if (typeof PaddleOCR === 'undefined') throw new Error('PaddleOCR 模块未加载');
+      ssPPOCR.ocrInstance = await PaddleOCR.create(wasmOptions);
+      ssPPOCR.mode = 'main';
+      OCR_CONCURRENCY = 1;
+      ssPPOCR.ready = true;
+      ssOcrTimeoutStreak = 0;
+      console.log('[PP-OCR] 已降级为主线程 wasm 实例，继续扫描');
+    }
+    throw e; // 当前帧由上层 catch 跳过，后续帧用（重建后的）实例继续
   }
-  return ssPPOCR.ocrInstance.predict(canvas);
 }
 
 // ===== 多视频对比导出（原生 ffmpeg 优先，回落 wasm 合成）=====
@@ -7133,22 +7202,23 @@ function ssSpawnOcrWorker(options) {
 async function ssOcrPPInit() {
   if (ssPPOCR.ready) return true;
   if (ssPPOCR.initPromise) return ssPPOCR.initPromise;
-  ssPPOCR.initPromise = (async () => {
-    try {
-      const options = {
-        lang: 'ch',
-        ocrVersion: 'PP-OCRv5',
-        textDetectionModelName: 'PP-OCRv5_mobile_det',
-        textDetectionModelAsset: { url: './ocr/models/PP-OCRv5_mobile_det_onnx_infer.tar' },
-        textRecognitionModelName: 'PP-OCRv5_mobile_rec',
-        textRecognitionModelAsset: { url: './ocr/models/PP-OCRv5_mobile_rec_onnx_infer.tar' },
-        // backend 'auto'：支持 WebGPU 的环境（桌面 WebView2 等）自动启用 GPU 推理，
-        // 会话创建失败或不可用时库内部自动回退 wasm
-        ortOptions: {
-          backend: 'auto',
-          wasmPaths: '/',
-        },
-      };
+      ssPPOCR.initPromise = (async () => {
+        try {
+          const options = {
+            lang: 'ch',
+            ocrVersion: 'PP-OCRv5',
+            textDetectionModelName: 'PP-OCRv5_mobile_det',
+            textDetectionModelAsset: { url: './ocr/models/PP-OCRv5_mobile_det_onnx_infer.tar' },
+            textRecognitionModelName: 'PP-OCRv5_mobile_rec',
+            textRecognitionModelAsset: { url: './ocr/models/PP-OCRv5_mobile_rec_onnx_infer.tar' },
+            // backend 'auto'：支持 WebGPU 的环境（桌面 WebView2 等）自动启用 GPU 推理，
+            // 会话创建失败或不可用时库内部自动回退 wasm
+            ortOptions: {
+              backend: 'auto',
+              wasmPaths: '/',
+            },
+          };
+          ssPPOCR.lastOptions = options; // 保存供 worker 重建 / wasm 降级时复用
 
       // 优先 Worker 池：OCR 不占主线程，多实例真并行（速度曲线扫描的大头）
       if (typeof Worker === 'function') {
