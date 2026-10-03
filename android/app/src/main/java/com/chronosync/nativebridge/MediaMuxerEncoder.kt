@@ -292,7 +292,8 @@ object MediaMuxerEncoder {
 
             width = format.getInteger(MediaFormat.KEY_WIDTH)
             height = format.getInteger(MediaFormat.KEY_HEIGHT)
-            colorFormat = format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+            // 注意：MediaExtractor.getTrackFormat() 不含 KEY_COLOR_FORMAT（那是解码器输出格式的属性），
+            // 在这里读取会得到 null 装箱值并触发 NPE——colorFormat 从 codec.outputFormat 获取（见 decodeFrame）
 
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
             codec!!.configure(format, null, null, 0)
@@ -338,12 +339,24 @@ object MediaMuxerEncoder {
                         c.releaseOutputBuffer(outIdx, false)
                         continue
                     }
-                    val outBuf = c.getOutputBuffer(outIdx)!!
-                    outBuf.position(info.offset)
-                    outBuf.limit(info.offset + info.size)
+                    // 首个输出后从解码器输出格式取 colorFormat（轨道格式里没有该键）
+                    if (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
+                        try { colorFormat = c.outputFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT) } catch (_: Throwable) {}
+                    }
                     val pts = info.presentationTimeUs
 
-                    val bmp = yuvToBitmap(outBuf)
+                    // 优先 Image API（自带 stride，兼容非紧凑布局输出），ByteBuffer 仅作紧凑布局兜底
+                    val img = try { c.getOutputImage(outIdx) } catch (_: Throwable) { null }
+                    val bmp = if (img != null) {
+                        val b = MediaCodecExtractor.imageToBitmap(img)
+                        try { img.close() } catch (_: Throwable) {}
+                        b
+                    } else {
+                        val outBuf = c.getOutputBuffer(outIdx)!!
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        if (outBuf.remaining() >= width * height * 3 / 2) yuvToBitmap(outBuf) else null
+                    }
                     if (bmp != null) {
                         if (pts >= targetPtsUs || (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             result = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)

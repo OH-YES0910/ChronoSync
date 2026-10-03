@@ -129,11 +129,19 @@ object MediaCodecExtractor {
                             abs(info.presentationTimeUs - targetTimesUs[nextTargetIdx]) <= 50_000
 
                     if (isTarget) {
-                        val outBuf = codec.getOutputBuffer(outIdx)!!
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-
-                        val bmp = yuv420ToBitmap(codec.outputFormat, outBuf, info.size)
+                        // 优先 Image API：自带 rowStride/pixelStride，兼容非紧凑布局的解码器输出
+                        // （部分模拟器/解码器 info.size 小于紧凑 NV12 预期，裸 ByteBuffer 会越界）
+                        val img = try { codec.getOutputImage(outIdx) } catch (_: Throwable) { null }
+                        val bmp = if (img != null) {
+                            val b = imageToBitmap(img)
+                            try { img.close() } catch (_: Throwable) {}
+                            b
+                        } else {
+                            val outBuf = codec.getOutputBuffer(outIdx)!!
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            yuv420ToBitmap(codec.outputFormat, outBuf, info.size)
+                        }
                         if (bmp != null) {
                             val outFile = File(outDir, "${prefix}_${"%04d".format(nextTargetIdx + 1)}.jpg")
                             saveImage(bmp, outFile)
@@ -175,6 +183,12 @@ object MediaCodecExtractor {
         val width = format.getInteger(MediaFormat.KEY_WIDTH)
         val height = format.getInteger(MediaFormat.KEY_HEIGHT)
         val colorFormat = format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+
+        // 紧凑布局保护：buffer 不足 width*height*1.5 时无法按紧凑解析（应走 Image 路径）
+        if (buf.remaining() < width * height * 3 / 2) {
+            Log.w(TAG, "输出 buffer 非紧凑布局（remaining=${buf.remaining()} < ${width * height * 3 / 2}），跳过该帧")
+            return null
+        }
 
         return when (colorFormat) {
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible -> {
@@ -272,6 +286,40 @@ object MediaCodecExtractor {
     private fun yuv420FlexibleToRgb(buf: ByteBuffer, width: Int, height: Int): IntArray {
         // 简化：假设是 NV12
         return nv12ToRgb(buf, width, height)
+    }
+
+    /**
+     * Image API → RGB Bitmap：逐 plane 按 rowStride/pixelStride 读取，
+     * 自动兼容 NV12（UV pixelStride=2）与 I420（=1）及各种对齐 stride。
+     */
+    internal fun imageToBitmap(img: android.media.Image): Bitmap? {
+        return try {
+            val width = img.width
+            val height = img.height
+            val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
+            val yBuf = yP.buffer; val uBuf = uP.buffer; val vBuf = vP.buffer
+            val yRS = yP.rowStride; val uRS = uP.rowStride; val vRS = vP.rowStride
+            val uPS = uP.pixelStride; val vPS = vP.pixelStride
+            val pixels = IntArray(width * height)
+            for (j in 0 until height) {
+                val yRow = j * yRS
+                val uRow = (j / 2) * uRS
+                val vRow = (j / 2) * vRS
+                for (i in 0 until width) {
+                    val y = (yBuf.get(yRow + i).toInt() and 0xff)
+                    val u = (uBuf.get(uRow + (i / 2) * uPS).toInt() and 0xff) - 128
+                    val v = (vBuf.get(vRow + (i / 2) * vPS).toInt() and 0xff) - 128
+                    val r = (y + 1.370705 * v).toInt().coerceIn(0, 255)
+                    val g = (y - 0.337633 * u - 0.698001 * v).toInt().coerceIn(0, 255)
+                    val b = (y + 1.732446 * u).toInt().coerceIn(0, 255)
+                    pixels[j * width + i] = Color.rgb(r, g, b)
+                }
+            }
+            Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Image→Bitmap 失败: ${e.message}")
+            null
+        }
     }
 
     /**
