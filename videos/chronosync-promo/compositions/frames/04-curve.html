@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>04-curve</title>
+    <!-- Frame 04 — 速度曲线：同图对比（高潮）| dataviz-countup (Adapt: 曲线 wipe 描绘 + 峰值 stamp) | 1920x1080 | 6.5s -->
+    <!-- Scenes: 0.05 标题+图卡入场 → 0.6–2.8 扫描 wipe 逐段揭示曲线（redraw signature）→ 2.8 完成 flash → 3.6/4.4 双峰「400+ km/h」stamp → 5.1 halo 收束 → hold -->
+  </head>
+  <body>
+    <template>
+      <style>
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei Bold"), local("Microsoft YaHei");
+          font-weight: 700;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI Bold"), local("Segoe UI");
+          font-weight: 700;
+          font-style: normal;
+        }
+
+        * {
+          box-sizing: border-box;
+        }
+
+        /* Root styled ONLY via #root */
+        #root {
+          position: absolute;
+          inset: 0;
+          width: 1920px;
+          height: 1080px;
+          overflow: hidden;
+          container-type: size;
+          font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+          color: #fafafa;
+        }
+
+        /* ---- track 0: full-bleed deep-ink ground ---- */
+        .bg {
+          position: absolute;
+          inset: 0;
+          z-index: 0;
+          background:
+            radial-gradient(1150px 720px at 50% 22%, rgba(99, 102, 241, 0.15), rgba(99, 102, 241, 0) 72%),
+            radial-gradient(880px 620px at 82% 88%, rgba(139, 92, 246, 0.1), rgba(139, 92, 246, 0) 72%),
+            #18181b;
+        }
+
+        .stage {
+          position: absolute;
+          inset: 0;
+          z-index: 1;
+          will-change: transform;
+        }
+
+        /* ---- header ---- */
+        .head {
+          position: absolute;
+          left: 280px;
+          top: 84px;
+          display: flex;
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 18px;
+        }
+        .accent {
+          display: block;
+          width: 60px;
+          height: 4px;
+          border-radius: 2px;
+          background: linear-gradient(90deg, #6366f1, #8b5cf6);
+          will-change: transform, opacity;
+        }
+        .title {
+          display: block;
+          font-size: 56px;
+          font-weight: 700;
+          line-height: 1.1;
+          letter-spacing: -0.02em;
+          color: #fafafa;
+          white-space: nowrap;
+          will-change: transform, opacity;
+        }
+
+        /* ---- chart card ---- */
+        .chart {
+          position: absolute;
+          left: 280px;
+          top: 196px;
+          width: 1360px;
+          height: 680px;
+          border-radius: 16px;
+          overflow: hidden;
+          border: 1.5px solid rgba(139, 92, 246, 0.5);
+          background: #101013;
+          will-change: transform, opacity;
+        }
+        .chart img {
+          position: absolute;
+          inset: 0;
+          display: block;
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          z-index: 0;
+        }
+
+        /* wipe cover — slides right to reveal the plot left→right (redraw) */
+        .cover {
+          position: absolute;
+          top: 0;
+          left: 0;
+          width: 1360px;
+          height: 680px;
+          z-index: 1;
+          background: linear-gradient(100deg, #141419 0%, #101014 100%);
+          will-change: transform;
+        }
+        .edge {
+          position: absolute;
+          left: 0;
+          top: 0;
+          width: 5px;
+          height: 100%;
+          background: linear-gradient(180deg, #6366f1 0%, #8b5cf6 60%, #6366f1 100%);
+        }
+
+        /* completion flash */
+        .flash {
+          position: absolute;
+          inset: 0;
+          z-index: 2;
+          background: linear-gradient(180deg, rgba(99, 102, 241, 0.4), rgba(139, 92, 246, 0.32));
+          opacity: 0;
+          will-change: opacity;
+        }
+
+        /* halo behind card (back-half close) */
+        .halo {
+          position: absolute;
+          left: 200px;
+          top: 150px;
+          width: 1520px;
+          height: 780px;
+          z-index: -1;
+          background: radial-gradient(closest-side, rgba(139, 92, 246, 0.4), rgba(99, 102, 241, 0.16) 55%, rgba(24, 24, 27, 0) 78%);
+          opacity: 0;
+          will-change: transform, opacity;
+        }
+
+        /* ---- peak stamps ---- */
+        .stamp {
+          position: absolute;
+          top: 14px;
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+          padding: 14px 28px;
+          border-radius: 100px;
+          background: rgba(16, 16, 19, 0.92);
+          border: 1.5px solid rgba(139, 92, 246, 0.65);
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 32px;
+          font-weight: 700;
+          letter-spacing: 0.02em;
+          color: #fafafa;
+          white-space: nowrap;
+          z-index: 3;
+          will-change: transform, opacity;
+        }
+        .st1 {
+          left: 405px;
+        }
+        .st2 {
+          left: 1005px;
+        }
+        .sdot {
+          display: block;
+          width: 14px;
+          height: 14px;
+          border-radius: 50%;
+        }
+        .sdot--red {
+          background: #ef4444;
+        }
+        .sdot--blue {
+          background: #3b82f6;
+        }
+      </style>
+
+      <div
+        id="root"
+        data-composition-id="04-curve"
+        data-width="1920"
+        data-height="1080"
+        data-duration="6.5"
+      >
+        <!-- full-bleed ground -->
+        <div class="clip bg" data-start="0" data-duration="6.5" data-track-index="0"></div>
+
+        <!-- content -->
+        <div class="clip stage" data-start="0" data-duration="6.5" data-track-index="1">
+          <div class="halo" id="cv04-halo"></div>
+
+          <div class="head">
+            <div class="accent" id="cv04-accent"></div>
+            <div class="title" id="cv04-title">速度曲线 · 同图对比</div>
+          </div>
+
+          <div class="chart" id="cv04-chart">
+            <img src="assets/speed-curve.png" alt="" />
+            <div class="cover" id="cv04-cover"><span class="edge"></span></div>
+            <div class="flash" id="cv04-flash"></div>
+            <div class="stamp st1" id="cv04-st1">
+              <span class="sdot sdot--red"></span>400+ km/h
+            </div>
+            <div class="stamp st2" id="cv04-st2">
+              <span class="sdot sdot--blue"></span>400+ km/h
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <script src="assets/gsap.min.js"></script>
+      <script>
+        (function () {
+          window.__timelines = window.__timelines || {};
+          var tl = gsap.timeline({ paused: true });
+
+          // macro camera push across the whole shot
+          tl.fromTo(
+            ".stage",
+            { scale: 1 },
+            { scale: 1.04, duration: 6.5, ease: "none" },
+            0
+          );
+
+          // header: accent draws, title lands (hero visible ≤0.5s)
+          tl.fromTo(
+            "#cv04-accent",
+            { scaleX: 0, opacity: 0 },
+            { scaleX: 1, opacity: 1, duration: 0.45, ease: "power3.out" },
+            0.05
+          );
+          tl.fromTo(
+            "#cv04-title",
+            { y: 30, opacity: 0 },
+            { y: 0, opacity: 1, duration: 0.5, ease: "power3.out" },
+            0.1
+          );
+
+          // chart card settles in under the title
+          tl.fromTo(
+            "#cv04-chart",
+            { opacity: 0, scale: 0.96, y: 30 },
+            { opacity: 1, scale: 1, y: 0, duration: 0.45, ease: "power3.out" },
+            0.05
+          );
+
+          // redraw signature: scan wipe reveals the plot left→right (0.6–2.8s)
+          tl.fromTo(
+            "#cv04-cover",
+            { x: 0 },
+            { x: 1360, duration: 2.2, ease: "none" },
+            0.6
+          );
+
+          // completion flash when the scan lands
+          tl.fromTo(
+            "#cv04-flash",
+            { opacity: 0 },
+            { opacity: 0.2, duration: 0.18, ease: "power1.out" },
+            2.8
+          );
+          tl.fromTo(
+            "#cv04-flash",
+            { opacity: 0.2 },
+            { opacity: 0, duration: 0.4, ease: "power2.out", immediateRender: false },
+            2.98
+          );
+
+          // peak stamps (back half): 400+ km/h on both summits
+          tl.fromTo(
+            "#cv04-st1",
+            { scale: 0.3, opacity: 0 },
+            { scale: 1, opacity: 1, duration: 0.45, ease: "back.out(1.7)" },
+            3.6
+          );
+          tl.fromTo(
+            "#cv04-st2",
+            { scale: 0.3, opacity: 0 },
+            { scale: 1, opacity: 1, duration: 0.45, ease: "back.out(1.7)" },
+            4.4
+          );
+
+          // halo blooms behind the card to close the climax, then hold
+          tl.fromTo(
+            "#cv04-halo",
+            { opacity: 0, scale: 0.9 },
+            { opacity: 0.3, scale: 1, duration: 0.8, ease: "power2.out" },
+            5.1
+          );
+
+          window.__timelines["04-curve"] = tl;
+        })();
+      </script>
+    </template>
+  </body>
+</html>

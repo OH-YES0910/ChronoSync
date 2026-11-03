@@ -20,7 +20,10 @@ fn main() {
             export_video::cancel_export,
             export_video::extract_speed_frames_batch,
             export_video::cleanup_speed_frames,
-            export_video::get_speed_frames_dir
+            export_video::get_speed_frames_dir,
+            export_video::list_storage,
+            export_video::delete_storage,
+            export_video::clear_storage
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChronoSync native window");

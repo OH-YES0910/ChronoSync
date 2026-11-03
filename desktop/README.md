@@ -1,6 +1,7 @@
 # ChronoSyncNative（桌面版）
 
-Tauri v2 壳 + 原生 ffmpeg 导出。UI 100% 复用 ChronoSync 网页资产（`src-tauri/` 根目录即网站根）。
+Tauri v2 壳 + 原生 ffmpeg 导出。UI 100% 复用仓库里的网页资产——`tauri.conf.json` 的
+`frontendDist` 直接指向 `../../www`，改网页不需要任何同步步骤。
 
 ## 构建前准备
 
@@ -23,5 +24,5 @@ npx tauri build
 ## 结构
 
 - `src-tauri/src/main.rs` — 窗口创建、无边框悬浮三键、命令注册
-- `src-tauri/src/export_video.rs` — 原生导出：多输入 filter_complex 合成（hstack/vstack/xstack）、保存对话框、进度事件
+- `src-tauri/src/export_video.rs` — 原生导出：多输入 filter_complex 合成（hstack/vstack/xstack）、保存对话框、进度事件；速度帧批量抽取；缓存/历史管理（`list_storage` / `delete_storage` / `clear_storage`，带路径白名单）
 - `src-tauri/bin/ffmpeg.exe` — 运行时捆绑的 ffmpeg 8.1.2（见上）

@@ -9,7 +9,9 @@
 ChronoSync/
 ├─ www/        网页版源码（唯一一份，三端共享）
 ├─ desktop/    Windows 桌面壳（Tauri v2 + 原生 ffmpeg 导出）
-└─ android/    安卓壳（WebView + 网页 WASM OCR / 原生导出）
+├─ android/    安卓壳（WebView + 网页 WASM OCR / 原生导出）
+├─ testdata/   测试用短视频（不打包进任何产物）
+└─ tests/      解析器单元测试（node tests/parsers.test.mjs）
 ```
 
 ## 三端架构一览
@@ -35,10 +37,12 @@ cd www && python -m http.server 8080   # 或 node server.js
 cd desktop && npm install && npx tauri build
 ```
 
-### 安卓
+### 安卓（只出 release 包）
 ```bash
-cd android && gradle assembleDebug
+cd android && gradle assembleRelease
 ```
+
+产物 `app/build/outputs/apk/release/app-release.apk`（release 构建需要本地签名配置，不入库）。
 
 > 网页资产由构建系统直接引用 `www/`（Tauri frontendDist / Gradle assets.srcDirs），
 > 改动 www 后无需任何同步步骤。

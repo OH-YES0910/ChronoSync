@@ -22,6 +22,276 @@
 // 默认关闭——安卓 WebView 上一次扫描几百条 console.log 有可观的累积开销。
 const SS_DEBUG = new URLSearchParams(location.search).has('debug');
 
+// ===== 超时常量（集中管理，避免魔法数字散落各处）=====
+// 原生任务（导出 / 批量抽帧）看门狗：超过该时长没有任何进度回调即判定挂死并取消
+const NATIVE_TASK_TIMEOUT_MS = 30000;
+// 视频元数据 / 首帧加载超时
+const VIDEO_LOAD_TIMEOUT_MS = 30000;
+// 视频曲线系列配色：与品牌靛蓝紫体系协调（明度接近，暗底可读）。
+// 图表绘制 / SVG 导出 / 片段对比面板多处共用，避免各自硬编码导致风格漂移。
+const SS_SERIES_COLORS = ['#818cf8', '#34d399', '#c084fc', '#fbbf24'];
+
+// 导出成片「平均亮度」告警阈值（0~255）：低于此值视为画面异常偏暗（多半是硬解出了黑帧）
+const EXPORT_LUMA_WARN_THRESHOLD = 16;
+
+// ===== UI 图标助手：统一使用 index.html 中的内联 SVG 雪碧图 =====
+function icon(name, cls) {
+  return `<svg class="icon${cls ? ' ' + cls : ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+}
+
+/** 设置按钮内容为「图标 + 文本」；text 必须是静态可信内容 */
+function setBtnLabel(el, iconName, text) {
+  if (!el) return;
+  el.innerHTML = (iconName ? icon(iconName, iconName === 'loader' ? 'icon-spin' : '') : '') + `<span>${text}</span>`;
+}
+
+// ===== 顶部步骤条 =====
+function updateStepper(flow, current) {
+  const root = document.getElementById(flow === 'cs' ? 'csStepper' : 'ssStepper');
+  if (!root) return;
+  root.querySelectorAll('.stepper-item').forEach(item => {
+    const step = Number(item.dataset.step);
+    item.classList.toggle('active', step === current);
+    item.classList.toggle('is-done', step < current);
+    if (step === current) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+  });
+  root.querySelectorAll('.stepper-line').forEach((line, i) => {
+    line.classList.toggle('is-done', i + 1 < current);
+  });
+}
+
+/** 步骤条点击：只允许回退（前进会触发分析，必须走主按钮） */
+function stepperGo(flow, target) {
+  const current = flow === 'cs' ? state.currentStep : ssState.currentStep;
+  if (!current || target >= current) return;
+  if (flow === 'cs') goToStep(target);
+  else ssGoToStep(target);
+}
+
+// ===== 历史记录管理（仅桌面/安卓：上传缓存与速度帧会真实占用磁盘，可查看并清理释放空间） =====
+// 网页端没有落盘文件，无此功能（最近使用的假恢复已删除）。
+const CS_STORAGE_ENTRY_RE = /^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)$/;
+
+function csFmtSize(bytes) {
+  if (!isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function csRelativeTime(ts) {
+  const m = Math.floor((Date.now() - ts) / 60000);
+  if (m < 1) return '刚刚';
+  if (m < 60) return `${m} 分钟前`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} 小时前`;
+  return `${Math.floor(h / 24)} 天前`;
+}
+
+/** 是否为原生环境（桌面 Tauri / 安卓桥），历史管理仅在原生环境显示 */
+function csHasNativeStorage() {
+  return !!((window.__TAURI__ && window.__TAURI__.core) || (window.NativeBridge && window.NativeBridge.listStorage));
+}
+
+async function csListStorage() {
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    return await window.__TAURI__.core.invoke('list_storage');
+  }
+  const raw = window.NativeBridge.listStorage();
+  if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
+  return JSON.parse(raw);
+}
+
+async function csDeleteStorage(path) {
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    return await window.__TAURI__.core.invoke('delete_storage', { path });
+  }
+  const raw = window.NativeBridge.deleteStorage(path);
+  if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
+  return raw === 'true';
+}
+
+async function csClearStorage() {
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    return await window.__TAURI__.core.invoke('clear_storage');
+  }
+  const raw = window.NativeBridge.clearStorage();
+  if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
+  return parseInt(raw, 10) || 0;
+}
+
+const CS_STORAGE_GROUP_LABEL = { uploads: '上传', speedFrames: '速度帧' };
+
+/** 渲染历史记录管理面板（主页下方；无缓存时显示占位说明） */
+async function renderStoragePanel() {
+  const row = document.getElementById('storagePanel');
+  const body = document.getElementById('storageBody');
+  const summary = document.getElementById('storageSummary');
+  if (!row || !body || !summary) return;
+  if (!csHasNativeStorage()) { row.hidden = true; return; }
+
+  let items;
+  try {
+    items = await csListStorage();
+  } catch (e) {
+    row.hidden = true;
+    console.warn('[storage] 列举失败:', e);
+    return;
+  }
+  row.hidden = false;
+
+  const total = items.reduce((s, it) => s + (it.size || 0), 0);
+  const groups = {};
+  for (const it of items) {
+    (groups[it.group] = groups[it.group] || { count: 0, size: 0 });
+    groups[it.group].count++;
+    groups[it.group].size += it.size || 0;
+  }
+  summary.innerHTML = items.length === 0
+    ? `${icon('check')} 暂无缓存文件（上传缓存会在 48 小时后自动清理）`
+    : `共 <strong>${items.length}</strong> 个文件 · 合计 <strong>${csFmtSize(total)}</strong>` +
+      Object.entries(groups).map(([g, v]) => `<br><small>${CS_STORAGE_GROUP_LABEL[g] || g}：${v.count} 个 · ${csFmtSize(v.size)}</small>`).join('');
+
+  body.innerHTML = items.length === 0 ? '' : items.map(it => {
+    const label = CS_STORAGE_GROUP_LABEL[it.group] || it.group;
+    // 文件名带 13 位时间戳前缀（落盘去重用），显示时剥掉便于辨认；完整名与路径保留在 title
+    const displayName = String(it.name).replace(/^\d{10,}_/, '');
+    return `<span class="storage-item" title="${escapeHTML(it.name)}&#10;${escapeHTML(it.path)}">
+      <span class="storage-item-main">
+        <span class="storage-item-name">${escapeHTML(displayName)}</span>
+        <span class="storage-item-meta">${label} · ${csFmtSize(it.size)} · ${csRelativeTime(it.modifiedMs)}</span>
+      </span>
+      <button type="button" class="storage-item-del" onclick="csDeleteStorageEntry('${escapeHTML(it.path)}')" aria-label="删除 ${escapeHTML(it.name)}">${icon('x')}</button>
+    </span>`;
+  }).join('');
+
+  const clearBtn = document.getElementById('storageClearBtn');
+  if (clearBtn) clearBtn.disabled = items.length === 0;
+}
+
+async function csDeleteStorageEntry(path) {
+  try {
+    await csDeleteStorage(path);
+    await renderStoragePanel();
+  } catch (e) {
+    showAlert('删除失败', String(e.message || e), 'x-circle');
+  }
+}
+
+async function csClearStorageAll() {
+  const ok = await showConfirm('清空全部缓存？', '将删除所有上传缓存与速度帧缓存文件，释放磁盘空间。此操作不可恢复。');
+  if (!ok) return;
+  try {
+    const freed = await csClearStorage();
+    await renderStoragePanel();
+    showAlert('已清空', `已释放 ${csFmtSize(freed)} 磁盘空间`, 'check');
+  } catch (e) {
+    showAlert('清空失败', String(e.message || e), 'x-circle');
+  }
+}
+
+// ===== 导出预估（与导出的码率公式保持一致） =====
+function csEstimateBitrate(targetHeight, targetFps, bitrateMulti) {
+  const estVh = Math.min(targetHeight, 1080);
+  return Math.round(8_000_000 * (estVh / 1080) * (targetFps / 30) * bitrateMulti);
+}
+
+function csFormatEstimate(durationSec, bitrateBps) {
+  const bytes = (bitrateBps * Math.max(0, durationSec)) / 8;
+  const mb = bytes / 1048576;
+  const size = mb >= 10 ? mb.toFixed(0) : mb.toFixed(1);
+  const mm = Math.floor(durationSec / 60);
+  const ss = Math.round(durationSec % 60);
+  return `${icon('clock')}<span>预计约 <strong>${size} MB</strong> · 时长 ${mm}:${String(ss).padStart(2, '0')}</span>`;
+}
+
+// ===== 导出预设 / 高级设置 =====
+const CS_RES_OPTIONS = [480, 720, 1080, 1440, 2160];
+const CS_FPS_OPTIONS = [25, 30, 60, 90, 120];
+const CS_BITRATE_MULTI = { low: 0.5, normal: 1, high: 2 };
+const CS_EXPORT_PRESETS = {
+  fast: { res: 0, fps: 0, bitrate: 'low' },
+  standard: { res: 2, fps: 1, bitrate: 'normal' },
+  high: { res: 3, fps: 2, bitrate: 'high' },
+};
+
+function toggleExportAdvanced(scope) {
+  const isCs = scope === 'cs';
+  const adv = document.getElementById(isCs ? 'exportAdvanced' : 'ssExportAdvanced');
+  const btn = document.getElementById(isCs ? 'exportAdvancedToggle' : 'ssExportAdvancedToggle');
+  if (!adv) return;
+  const open = !adv.classList.toggle('hidden');
+  if (btn) btn.classList.toggle('open', open);
+}
+
+/**
+ * 绑定一套导出控件：预设按钮、高级折叠、预估体积/时长。
+ * cfg: { resId, fpsId, resValId, fpsValId, bitrateId, presetsId, estimateId, durationSec }
+ */
+function initExportControls(cfg) {
+  const res = document.getElementById(cfg.resId);
+  const fps = document.getElementById(cfg.fpsId);
+  const presets = document.getElementById(cfg.presetsId);
+  const estimate = document.getElementById(cfg.estimateId);
+  if (!res || !fps || !presets) return null;
+
+  let duration = cfg.durationSec || 0;
+
+  const activeBitrate = () => {
+    const box = document.getElementById(cfg.bitrateId);
+    const b = box && box.querySelector('.bitrate-btn.active');
+    return (b && b.dataset.val) || 'normal';
+  };
+
+  const refreshEstimate = () => {
+    if (!estimate) return;
+    const h = CS_RES_OPTIONS[Number(res.value)] || 1080;
+    const f = CS_FPS_OPTIONS[Number(fps.value)] || 30;
+    const bps = csEstimateBitrate(h, f, CS_BITRATE_MULTI[activeBitrate()] || 1);
+    estimate.innerHTML = csFormatEstimate(duration, bps);
+  };
+
+  const applyPreset = (name) => {
+    const p = CS_EXPORT_PRESETS[name];
+    if (!p) return;
+    res.value = String(p.res);
+    fps.value = String(p.fps);
+    // 触发既有监听，让分辨率/帧率文字同步更新
+    res.dispatchEvent(new Event('input', { bubbles: true }));
+    fps.dispatchEvent(new Event('input', { bubbles: true }));
+    const box = document.getElementById(cfg.bitrateId);
+    if (box) {
+      box.querySelectorAll('.bitrate-btn').forEach(b => b.classList.toggle('active', b.dataset.val === p.bitrate));
+    }
+    presets.querySelectorAll('.preset-btn').forEach(b => b.classList.toggle('active', b.dataset.preset === name));
+    refreshEstimate();
+  };
+
+  presets.querySelectorAll('.preset-btn').forEach(btn => {
+    btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+  });
+  res.addEventListener('input', refreshEstimate);
+  fps.addEventListener('input', refreshEstimate);
+  const bitrateBox = document.getElementById(cfg.bitrateId);
+  if (bitrateBox) bitrateBox.querySelectorAll('.bitrate-btn').forEach(b => b.addEventListener('click', refreshEstimate));
+
+  // 用当前滑杆值反推高亮哪个预设
+  const matched = Object.keys(CS_EXPORT_PRESETS).find(k => {
+    const p = CS_EXPORT_PRESETS[k];
+    return Number(res.value) === p.res && Number(fps.value) === p.fps;
+  });
+  presets.querySelectorAll('.preset-btn').forEach(b => b.classList.toggle('active', b.dataset.preset === matched));
+  refreshEstimate();
+
+  return {
+    /** 扫描完成后用真实片段时长刷新预估 */
+    refresh: (d) => { if (typeof d === 'number' && isFinite(d)) duration = d; refreshEstimate(); },
+    applyPreset,
+  };
+}
+
 // ===== 全局日志：环形缓冲 + 悬浮面板 + 导出 txt（原生环境显示入口）=====
 const CS_LOG_MAX = 600;
 const csLogs = [];
@@ -78,12 +348,12 @@ function csEnsureLogUI() {
   `;
   document.head.appendChild(style);
   const fab = document.createElement('div');
-  fab.id = 'csLogFab'; fab.title = '运行日志'; fab.textContent = '📋';
+  fab.id = 'csLogFab'; fab.title = '运行日志'; fab.innerHTML = icon('copy');
   const modal = document.createElement('div');
   modal.id = 'csLogModal'; modal.className = 'hidden';
   modal.innerHTML = `
     <div class="csLogBox">
-      <div class="csLogHead"><b>📋 运行日志</b><span id="csLogCount" style="color:#888"></span>
+      <div class="csLogHead"><b>${icon('copy')} 运行日志</b><span id="csLogCount" style="color:#888"></span>
         <span class="csLogBtns">
           <button onclick="csCopyLogs()">复制</button>
           <button onclick="csExportLogFile()">导出txt</button>
@@ -121,24 +391,24 @@ function csEnsureLogUI() {
 }
 async function csCopyLogs() {
   const text = csLogText();
-try { await navigator.clipboard.writeText(text); showAlert('已复制', '日志已复制到剪贴板', '📋'); }
+try { await navigator.clipboard.writeText(text); showAlert('已复制', '日志已复制到剪贴板', 'copy'); }
     catch (_) {
       const ta = document.createElement('textarea');
       ta.value = text; document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); showAlert('已复制', '日志已复制到剪贴板', '📋'); } catch (e) { showAlert('复制失败', e && e.message || '无法复制到剪贴板', '❌'); }
+      try { document.execCommand('copy'); showAlert('已复制', '日志已复制到剪贴板', 'copy'); } catch (e) { showAlert('复制失败', e && e.message || '无法复制到剪贴板', 'x-circle'); }
       ta.remove();
     }
 }
 async function csExportLogFile() {
   const text = csLogText();
-  if (!text) { showAlert('提示', '暂无日志', '📋'); return; }
+  if (!text) { showAlert('提示', '暂无日志', 'copy'); return; }
   // 安卓原生：写入下载目录；其余环境：浏览器下载
   try {
     if (ssNBOk && window.NativeBridge.saveTextFile) {
       const d = new Date();
       const name = `chronosync-log-${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}.txt`;
       const p = window.NativeBridge.saveTextFile(name, text);
-      showAlert(p ? '已保存' : '保存失败', p ? `已保存到下载目录:\n${p}` : '无法写入日志文件', p ? '📋' : '❌');
+      showAlert(p ? '已保存' : '保存失败', p ? `已保存到下载目录:\n${p}` : '无法写入日志文件', p ? 'copy' : 'x-circle');
       return;
     }
   } catch (e) { /* 回落浏览器下载 */ }
@@ -164,6 +434,7 @@ function escapeHTML(s) {
 // ===== 全局状态 =====
 const state = {
   videos: [],              // [{id, file, url, name, duration}]
+  currentStep: 1,          // 当前向导步骤（顶部步骤条用）
   regions: {},             // {videoId: {x, y, w, h}} 百分比
   frames: {},              // {videoId: [{videoTime, timerValue}]}
   offsets: {},             // {videoId: offsetSeconds}
@@ -575,7 +846,13 @@ function enterModule(moduleId) {
   document.getElementById('page-home').classList.remove('active');
   document.getElementById(`page-${moduleId}`).classList.add('active');
   state.currentPage = moduleId;
-  if (moduleId === 'speedscope') ssOcrTestRender();
+  // 进入工具页时步骤条回到第 1 步（各步骤区块本身由 goToStep 控制显示）
+  if (moduleId === 'chronosync') { state.currentStep = 1; updateStepper('cs', 1); }
+  if (moduleId === 'speedscope') {
+    ssState.currentStep = 1;
+    updateStepper('ss', 1);
+    ssOcrTestRender();
+  }
 }
 
 function confirmExit(moduleId) {
@@ -611,13 +888,14 @@ function closeModal() {
 }
 
 // ===== 通用错误提示弹窗 =====
-function showAlert(title, message, icon) {
+// iconName：SVG 图标名（如 'x-circle' / 'alert' / 'copy'），缺省为错误图标
+function showAlert(title, message, iconName) {
   const elTitle = document.getElementById('alertModal-title');
   const elMsg = document.getElementById('alertMessage');
   const elIcon = document.getElementById('alertIcon');
   if (elTitle) elTitle.textContent = title || '出错了';
   if (elMsg) elMsg.textContent = message || '发生了未知错误';
-  if (elIcon) elIcon.textContent = icon || '❌';
+  if (elIcon) elIcon.innerHTML = icon(iconName || 'x-circle');
   const modal = document.getElementById('alertModal');
   if (modal) {
     modal.classList.remove('hidden');
@@ -643,7 +921,7 @@ function showConfirm(title, message) {
     overlay.style.zIndex = '1001';
     overlay.innerHTML = `
       <div class="modal-box">
-        <div class="modal-icon" aria-hidden="true">⚠️</div>
+        <div class="modal-icon" aria-hidden="true">${icon('alert')}</div>
         <div class="modal-actions">
           <button class="modal-btn modal-btn-cancel" data-action="cancel">取消</button>
           <button class="modal-btn modal-btn-confirm" data-action="confirm">确认</button>
@@ -764,6 +1042,9 @@ function clearSpeedScopeData() {
   ssState.scanning = false;
   ssState.scanAbortController = null;
   ssState.trimming = false;
+  // 速度显示模式回到默认的「虚速」
+  ssState.speedMode = 'display';
+  if (typeof ssSyncSpeedModeUI === 'function') ssSyncSpeedModeUI('display');
   
   // 清空UI（元素可能不存在，需要检查）
   const elVideoList = document.getElementById('ss-videoList');
@@ -791,8 +1072,6 @@ function clearSpeedScopeData() {
   // 重新隐藏导出/图表区域（防止下次进入时残留可见状态）
   const elGenBtns = document.querySelector('#page-speedscope .ss-export-btns');
   if (elGenBtns) { elGenBtns.classList.add('hidden'); elGenBtns.style.display = ''; }
-  const elExportBtns = document.getElementById('ssExportBtns');
-  if (elExportBtns) { elExportBtns.classList.add('hidden'); elExportBtns.style.display = ''; }
   const elExportSection = document.getElementById('ssExportVideoSection');
   if (elExportSection) { elExportSection.classList.add('hidden'); elExportSection.style.display = ''; }
   const elSpeedCurveProgress = document.getElementById('ssSpeedCurveProgress');
@@ -891,6 +1170,7 @@ function handleFiles(files) {
   const restoreHint = document.querySelector('.restore-hint');
   if (restoreHint) restoreHint.remove();
 
+
   // Tauri / 安卓原生模式：后台静默持久化到磁盘，供原生导出直接读盘
   if ((window.__TAURI__ && window.__TAURI__.core) || ssNBOk) {
     persistFilesForNative(state.videos, validFiles);
@@ -903,12 +1183,21 @@ function handleFiles(files) {
 function renderVideoList() {
   const container = document.getElementById('videoList');
   const nextBtn1 = document.getElementById('nextBtn1');
-  
+
+  // 已有文件时上传区收缩成一条细栏，避免一次性动作占满整屏
+  const uploadArea = document.getElementById('uploadArea');
+  if (uploadArea) {
+    const has = state.videos.length > 0;
+    uploadArea.classList.toggle('has-files', has);
+    const ph = uploadArea.querySelector('.upload-placeholder p');
+    if (ph) ph.textContent = has ? '继续添加视频（最多 4 个）' : '拖放视频文件到此处，或点击选择';
+  }
+
   container.innerHTML = state.videos.map((v, i) => `
     <div class="video-item">
       <video class="video-thumb" src="${v.url}" muted preload="auto" data-id="${v.id}"></video>
       <span class="video-name">${escapeHTML(v.name)}</span>
-      <button class="remove-btn" onclick="removeVideo('${v.id}')">✕</button>
+      <button class="remove-btn" onclick="removeVideo('${v.id}')" aria-label="移除 ${escapeHTML(v.name)}">${icon('x')}</button>
     </div>
   `).join('');
   
@@ -965,6 +1254,8 @@ function removeVideo(id) {
 function goToStep(step) {
   document.querySelectorAll('.step').forEach(s => s.classList.add('hidden'));
   document.getElementById(`step${step}`).classList.remove('hidden');
+  state.currentStep = step;
+  updateStepper('cs', step);
   // 切换步骤时滚动到顶部
   window.scrollTo(0, 0);
   
@@ -1004,7 +1295,7 @@ function initRegionSelection() {
       </div>
       <div class="region-controls">
         <input type="range" id="seek-${v.id}" min="0" max="100" value="10">
-        <button onclick="randomSeek('${v.id}')">🎲 随机</button>
+        <button onclick="randomSeek('${v.id}')">${icon('dice')}<span>随机</span></button>
       </div>
       <div class="region-display" id="display-${v.id}">未选择区域</div>
     </div>
@@ -1403,18 +1694,18 @@ async function analyzeVideos() {
     function onFrameComplete(videoName) {
       completedFrames++;
       const pct = Math.round(5 + (completedFrames / totalFrames) * 85);
-      if (fillEl) { fillEl.style.width = pct + '%'; fillEl.setAttribute('aria-valuenow', pct); }
+      ssProgressTo(fillEl, pct);
       if (labelEl) labelEl.textContent = `正在分析帧...`;
     }
     
     // 并行处理所有视频OCR，每帧回调更新进度
     await Promise.all(state.videos.map(v => extractFrames(v.id, onFrameComplete)));
     
-    if (fillEl) { fillEl.style.width = '95%'; fillEl.setAttribute('aria-valuenow', 95); }
+    ssProgressTo(fillEl, 95);
     if (labelEl) labelEl.textContent = '正在计算偏移...';
     
     await calculateBestOffset();
-    if (fillEl) { fillEl.style.width = '100%'; fillEl.setAttribute('aria-valuenow', 100); }
+    ssProgressTo(fillEl, 100);
     
     // 构建各视频偏移显示
     const offsetSummary = state.videos.filter(v => state.frames[v.id] && state.frames[v.id].length >= 2)
@@ -1457,7 +1748,7 @@ function initSync() {
     const offset = state.offsets[v.id] || 0;
     const hasOCR = state.frames[v.id] && state.frames[v.id].length > 0;
     const label = i === 0 ? '基准' : `+${offset.toFixed(3)}s`;
-    const ocrBadge = hasOCR ? '' : ' ⚠️未识别';
+    const ocrBadge = hasOCR ? '' : ' ' + icon('alert') + '未识别';
     return `<span class="offset-tag ${i === 0 ? 'base' : ''}">${v.name.replace(/\.[^.]+$/, '')}: ${label}${ocrBadge}</span>`;
   }).join(' ');
   
@@ -1492,7 +1783,7 @@ function initSync() {
     
     <div class="sync-controls">
       <div class="play-control">
-        <button id="playBtn" onclick="toggleSyncPlay()">▶ 同步播放</button>
+        <button id="playBtn" onclick="toggleSyncPlay()">${icon('play')}<span>同步播放</span></button>
       </div>
       <div class="timer-control">
         <label>时间:</label>
@@ -1521,35 +1812,49 @@ function initSync() {
         </div>
       </div>
       
-      <div class="export-sliders">
-        <div class="slider-row">
-          <label>分辨率</label>
-          <input type="range" id="exportRes" min="0" max="4" step="1" value="2">
-          <span class="slider-val" id="exportResVal">1080p</span>
-        </div>
-        <div class="slider-row">
-          <label>帧率</label>
-          <input type="range" id="exportFps" min="0" max="4" step="1" value="1">
-          <span class="slider-val" id="exportFpsVal">30fps</span>
-        </div>
-        <div class="slider-row">
-          <label>码率</label>
-          <div class="bitrate-btns" id="bitrateBtns">
-            <button class="bitrate-btn" data-val="low">较低</button>
-            <button class="bitrate-btn active" data-val="normal">正常</button>
-            <button class="bitrate-btn" data-val="high">较高</button>
+      <div class="export-presets" id="exportPresets">
+        <button type="button" class="preset-btn" data-preset="fast">快速<span>480p · 25fps</span></button>
+        <button type="button" class="preset-btn active" data-preset="standard">标准<span>1080p · 30fps</span></button>
+        <button type="button" class="preset-btn" data-preset="high">高画质<span>1440p · 60fps</span></button>
+      </div>
+
+      <button type="button" class="export-advanced-toggle" id="exportAdvancedToggle" onclick="toggleExportAdvanced('cs')">
+        ${icon('chevron-down')}<span>高级设置</span>
+      </button>
+
+      <div class="export-advanced hidden" id="exportAdvanced">
+        <div class="export-sliders">
+          <div class="slider-row">
+            <label>分辨率</label>
+            <input type="range" id="exportRes" min="0" max="4" step="1" value="2">
+            <span class="slider-val" id="exportResVal">1080p</span>
+          </div>
+          <div class="slider-row">
+            <label>帧率</label>
+            <input type="range" id="exportFps" min="0" max="4" step="1" value="1">
+            <span class="slider-val" id="exportFpsVal">30fps</span>
+          </div>
+          <div class="slider-row">
+            <label>码率</label>
+            <div class="bitrate-btns" id="bitrateBtns">
+              <button class="bitrate-btn" data-val="low">较低</button>
+              <button class="bitrate-btn active" data-val="normal">正常</button>
+              <button class="bitrate-btn" data-val="high">较高</button>
+            </div>
+          </div>
+          <div class="slider-row">
+            <label>格式</label>
+            <select id="exportFormat">
+              <option value="mp4">MP4 (H.264)</option>
+              <option value="webm">WebM (VP9)</option>
+            </select>
           </div>
         </div>
-        <div class="slider-row">
-          <label>格式</label>
-          <select id="exportFormat">
-            <option value="mp4">MP4 (H.264)</option>
-            <option value="webm">WebM (VP9)</option>
-          </select>
-        </div>
       </div>
+
+      <div class="export-estimate" id="exportEstimate"></div>
       
-      <button id="exportBtn" onclick="exportVideo()">📹 导出视频</button>
+      <button id="exportBtn" onclick="exportVideo()">${icon('film')}<span>导出视频</span></button>
       
       <div id="exportProgress" class="export-progress" style="display:none;"></div>
     </div>
@@ -1587,6 +1892,14 @@ function initSync() {
   // 默认选中值
   resSlider.value = 2; resVal.textContent = '1080p';
   fpsSlider.value = 1; fpsVal.textContent = '30fps';
+
+  // 预设 / 高级折叠 / 预估
+  initExportControls({
+    resId: 'exportRes', fpsId: 'exportFps',
+    resValId: 'exportResVal', fpsValId: 'exportFpsVal',
+    bitrateId: 'bitrateBtns', presetsId: 'exportPresets', estimateId: 'exportEstimate',
+    durationSec: Math.max(...allVideos.map(v => v.duration || 0), 0),
+  });
   
     const loadPromises = allVideos.map((v, idx) => {
       return new Promise(resolve => {
@@ -1698,7 +2011,7 @@ function startSyncPlay() {
     onStateChange: (playing) => {
       const btn = document.getElementById('playBtn');
       if (btn) {
-        btn.textContent = playing ? '⏸ 暂停' : '▶ 同步播放';
+        setBtnLabel(btn, playing ? 'pause' : 'play', playing ? '暂停' : '同步播放');
         btn.classList.toggle('active-play', playing);
       }
     }
@@ -1707,7 +2020,7 @@ function startSyncPlay() {
   state.isPlaying = true;
   const btn = document.getElementById('playBtn');
   if (btn) {
-    btn.textContent = '⏸ 暂停';
+    setBtnLabel(btn, 'pause', '暂停');
     btn.classList.add('active-play');
   }
   stateSyncEngine.play();
@@ -1718,21 +2031,12 @@ function pauseSyncPlay() {
   if (stateSyncEngine) stateSyncEngine.pause();
   const btn = document.getElementById('playBtn');
   if (btn) {
-    btn.textContent = '▶ 同步播放';
+    setBtnLabel(btn, 'play', '同步播放');
     btn.classList.remove('active-play');
   }
 }
 
-// ===== 导出视频（v74: ffmpeg.wasm 单线程编码，本地文件）=====
-const FFMPEG_LOCAL = './ffmpeg';
-
-// toBlobURL: fetch→blob→URL，绕过CORS（替代@ffmpeg/util的同名函数）
-async function toBlobURL(url, mimeType) {
-  const resp = await fetch(url);
-  const buf = await resp.arrayBuffer();
-  const blob = new Blob([buf], { type: mimeType });
-  return URL.createObjectURL(blob);
-}
+// ===== 导出视频（原生优先，网页端走 WebCodecs）=====
 
 async function exportVideo() {
   if (state.exporting) return;
@@ -1741,7 +2045,7 @@ async function exportVideo() {
   const exportBtn = document.getElementById('exportBtn');
   const progressEl = document.getElementById('exportProgress');
   exportBtn.disabled = true;
-  exportBtn.textContent = '⏳ 导出中...';
+  setBtnLabel(exportBtn, 'loader', '导出中...');
   progressEl.style.display = 'block';
   progressEl.textContent = '准备导出...';
 
@@ -1750,7 +2054,7 @@ async function exportVideo() {
   const orderedVideos = getExportVideoOrder();
   const validVideos = orderedVideos.filter(v => state.frames[v.id] && state.frames[v.id].length > 0);
   if (validVideos.length < 2) {
-    exportBtn.disabled = false; exportBtn.textContent = '📹 导出视频'; state.exporting = false;
+    exportBtn.disabled = false; setBtnLabel(exportBtn, 'film', '导出视频'); state.exporting = false;
     showAlert('提示', '请至少完成两个视频的同步识别后再导出');
     return;
   }
@@ -1827,7 +2131,7 @@ async function exportVideo() {
       } catch (_) {}
       if (!savePath) {
         progressEl.innerHTML = '已取消导出';
-        exportBtn.disabled = false; exportBtn.textContent = '📹 导出视频'; state.exporting = false;
+        exportBtn.disabled = false; setBtnLabel(exportBtn, 'film', '导出视频'); state.exporting = false;
         return;
       }
 
@@ -1839,7 +2143,7 @@ async function exportVideo() {
         clearTimeout(wdTimer);
         wdTimer = setTimeout(() => {
           try { window.__TAURI__.core.invoke('cancel_export'); } catch (_) {}
-        }, 30000);
+        }, NATIVE_TASK_TIMEOUT_MS);
       };
       try {
         kickWd();
@@ -1861,7 +2165,7 @@ async function exportVideo() {
         _csLastExportPath = res.path;
         progressEl.dataset.state = 'done';
         progressEl.innerHTML = exportDoneCard(res, {
-          actions: [{ label: '📂 打开所在文件夹', onclick: 'csRevealExportFile()' }]
+          actions: [{ label: icon('folder-open') + '<span>打开所在文件夹</span>', onclick: 'csRevealExportFile()' }]
         });
         return;
       } catch (err) {
@@ -1871,8 +2175,11 @@ async function exportVideo() {
           progressEl.textContent = '导出已取消（30 秒无响应，已终止原生进程）';
           return;
         }
-        console.error('[native] 原生导出失败，回退 wasm:', err);
-        progressEl.textContent = `原生导出失败（${(err && err.message) || err}），改用兼容模式...`;
+        // 原生失败不再静默回落到兼容模式：ffmpeg.wasm 慢数十倍且无法取消，用户会误以为「换个方式继续」
+        console.error('[native] 原生导出失败:', err);
+        progressEl.dataset.state = 'error';
+        progressEl.textContent = `原生导出失败：${(err && err.message) || err}。未自动回落兼容模式（兼容模式会慢数十倍且无法取消），可尝试降低分辨率/帧率后重试。`;
+        return;
       } finally {
         clearTimeout(wdTimer);
         if (unlisten) unlisten();
@@ -1901,7 +2208,7 @@ async function exportVideo() {
           const armWatchdog = () => setTimeout(() => {
             try { window.NativeBridge.cancelExport && window.NativeBridge.cancelExport(); } catch (_) {}
             reject(new Error('原生导出无响应（30秒无回调，已取消）'));
-          }, 30000);
+          }, NATIVE_TASK_TIMEOUT_MS);
           let watchdog = armWatchdog();
           const kick = () => { clearTimeout(watchdog); watchdog = armWatchdog(); };
           window.__onNativeExportOnce = (payload) => {
@@ -1928,18 +2235,20 @@ async function exportVideo() {
         progressEl.dataset.state = 'done';
         const inGallery = /Movies\/ChronoSync\//.test(res.path);
         progressEl.innerHTML = exportDoneCard(res, inGallery
-          ? { note: '🖼️ 已保存到相册：Movies/ChronoSync/' + (res.path.split('/').pop() || ''),
+          ? { note: icon('image') + ' 已保存到相册：Movies/ChronoSync/' + (res.path.split('/').pop() || ''),
               engine: res.engine,
-              actions: [{ label: '▶️ 打开视频', onclick: 'csOpenExportVideo()' }] }
+              actions: [{ label: icon('play') + '<span>打开视频</span>', onclick: 'csOpenExportVideo()' }] }
           : {
-              note: '📁 已保存到应用目录（相册未收录），可导出到系统下载',
+              note: icon('folder') + ' 已保存到应用目录（相册未收录），可导出到系统下载',
               engine: res.engine,
-              actions: [{ label: '⬇️ 保存到系统下载', onclick: 'csPublishExportToDownloads()' }]
+              actions: [{ label: icon('download') + '<span>保存到系统下载</span>', onclick: 'csPublishExportToDownloads()' }]
             });
         return;
       } catch (err) {
-        console.warn('[native-android] 导出失败，回退 wasm:', err);
-        progressEl.textContent = '原生导出不可用，改用兼容模式...';
+        console.warn('[native-android] 导出失败:', err);
+        progressEl.dataset.state = 'error';
+        progressEl.textContent = `原生导出失败：${(err && err.message) || err}。未自动回落兼容模式（兼容模式会慢数十倍且无法取消），可尝试降低分辨率/帧率后重试。`;
+        return;
       }
     }
   } catch (err) {
@@ -1949,20 +2258,18 @@ async function exportVideo() {
   } finally {
     // 原生导出成功路径是直接 return，没有这里按钮会永远停在"导出中"
     exportBtn.disabled = false;
-    exportBtn.textContent = '📹 导出视频';
+    setBtnLabel(exportBtn, 'film', '导出视频');
     state.exporting = false;
   }
 
-  // ===== wasm 合成兜底（浏览器 / 无原生路径时）=====
+  // ===== WebCodecs 合成路径（仅纯网页 / 视频未持久化的原生环境；原生失败不再走这里）=====
   try {
-    console.warn('[export] 走 wasm 兼容模式（原生导出不可用或已失败）');
-    progressEl.textContent = '兼容模式导出中（原生不可用）...';
-    // 上面原生分支的 finally 在纯浏览器/原生失败回落时也会执行，已把 exporting
-    // 复位、按钮恢复；这里必须重新武装，否则抽帧循环 `if (!state.exporting) break`
-    // 第一轮就退出，报"未提取到帧"
-    state.exporting = true;
-    exportBtn.disabled = true;
-    exportBtn.textContent = '⏳ 导出中...';
+    console.log('[export] 走 WebCodecs 合成模式');
+    if (!window.WebCodecsExport || !window.WebCodecsExport.isSupported()) {
+      throw new Error('当前浏览器不支持 WebCodecs（需要 Chrome/Edge 94+ 或同等内核）');
+    }
+    progressEl.textContent = 'WebCodecs 导出中（硬件解码+编码）...';
+
     // 目标分辨率基于源视频高度
     const baseVideoEl = document.getElementById(`syncvideo-${validVideos[0].id}`);
     if (!baseVideoEl || !baseVideoEl.videoWidth) throw new Error('同步视频未加载');
@@ -1973,167 +2280,54 @@ async function exportVideo() {
     const vh = Math.round(rawH * scale);
     const fps = targetFps;
     const totalDuration = maxEndTime - exportStartTime;
-    const totalFrames = Math.ceil(totalDuration * fps);
-    const frameInterval = 1 / fps;
+    if (!(totalDuration > 0)) throw new Error('导出范围无效');
 
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (layout === 'horizontal') {
-      canvas.width = vw * videoCount; canvas.height = vh;
-    } else if ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3) {
-      canvas.width = vw * 2; canvas.height = vh * 2;
-    } else if (layout === 'grid-4' && videoCount === 4) {
-      canvas.width = vw * 2; canvas.height = vh * 2;
-    } else {
-      canvas.width = vw; canvas.height = vh * videoCount;
-    }
-    const totalPixels = canvas.width * canvas.height;
-    if (totalPixels > 8_000_000) {
-      throw new Error(`画布太大 (${canvas.width}x${canvas.height} = ${(totalPixels/1000000).toFixed(1)}MP)，请降低分辨率`);
-    }
-    progressEl.textContent = `准备编码器...（画面 ${canvas.width}×${canvas.height} @ ${fps}fps）`;
-
-    const { FFmpeg } = FFmpegWASM;
-    const ffmpeg = new FFmpeg();
-    let lastEncPct = -1;
-    ffmpeg.on('log', ({ message }) => {
-      const m = message.match(/frame=\s*(\d+)/);
-      if (m) {
-        const done = parseInt(m[1]);
-        const pct = Math.min(99, Math.round(done / Math.max(1, totalFrames) * 100));
-        if (pct !== lastEncPct) {
-          lastEncPct = pct;
-          progressEl.textContent = `编码中 ${pct}%（${done}/${totalFrames} 帧）`;
-        }
-      }
+    const inputs = validVideos.map(v => {
+      const offset = state.offsets[v.id] || 0;
+      const start = Math.max(0.01, exportStartTime + offset);
+      return { file: v.file, url: v.url, start, end: v.duration, name: v.name };
     });
-    await ffmpeg.load({
-      coreURL: await toBlobURL(`${FFMPEG_LOCAL}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${FFMPEG_LOCAL}/ffmpeg-core.wasm`, 'application/wasm'),
-    });
-    progressEl.textContent = '加载视频...';
-
-    exportVideos = await Promise.all(validVideos.map(async (v) => {
-      const vid = document.createElement('video');
-      vid.src = v.url; vid.muted = true; vid.preload = 'auto';
-      // 防止 drawImage 后 canvas 被污染（Tainted canvas 导致 toBlob 失败）
-      vid.crossOrigin = 'anonymous';
-      await new Promise((resolve, reject) => {
-        vid.addEventListener('loadeddata', resolve);
-        vid.addEventListener('error', () => reject(new Error(`视频加载失败: ${v.name}`)));
-        vid.load();
-      });
-      vid.currentTime = Math.max(0.01, exportStartTime + (state.offsets[v.id] || 0));
-      await new Promise(resolve => { vid.addEventListener('seeked', resolve, { once: true }); setTimeout(resolve, 2000); });
-      return vid;
-    }));
 
     const renderStart = performance.now();
-    function drawFrame() {
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      if (layout === 'horizontal') {
-        validVideos.forEach((v, i) => ctx.drawImage(exportVideos[i], i * vw, 0, vw, vh));
-      } else if (layout === 'top1-bottom2' && videoCount === 3) {
-        ctx.drawImage(exportVideos[0], vw * 0.5, 0, vw, vh);
-        ctx.drawImage(exportVideos[1], 0, vh, vw, vh);
-        ctx.drawImage(exportVideos[2], vw, vh, vw, vh);
-      } else if (layout === 'top2-bottom1' && videoCount === 3) {
-        ctx.drawImage(exportVideos[0], 0, 0, vw, vh);
-        ctx.drawImage(exportVideos[1], vw, 0, vw, vh);
-        ctx.drawImage(exportVideos[2], vw * 0.5, vh, vw, vh);
-      } else if (layout === 'grid-4' && videoCount === 4) {
-        validVideos.forEach((v, i) => ctx.drawImage(exportVideos[i], (i % 2) * vw, Math.floor(i / 2) * vh, vw, vh));
-      } else {
-        validVideos.forEach((v, i) => ctx.drawImage(exportVideos[i], 0, i * vh, vw, vh));
-      }
-    }
-    function seekAll(time) {
-      const ps = validVideos.map((v, i) => {
-        const vid = exportVideos[i];
-        const offset = state.offsets[v.id] || 0;
-        const target = Math.max(0.01, Math.min(v.duration - 0.01, time + offset));
-        if (Math.abs(vid.currentTime - target) < frameInterval * 0.5) return Promise.resolve();
-        return new Promise(resolve => {
-          let done = false;
-          const finish = () => { if (!done) { done = true; resolve(); } };
-          vid.addEventListener('seeked', finish, { once: true });
-          vid.currentTime = target;
-          setTimeout(finish, 2500);
-        });
-      });
-      return Promise.all(ps);
-    }
-    function updateProgress(frameIdx, tag) {
-      if (frameIdx % Math.max(1, Math.floor(fps * 2)) === 0 || frameIdx === totalFrames - 1) {
-        const elapsed = (performance.now() - renderStart) / 1000;
-        const speed = frameIdx / Math.max(0.1, elapsed);
-        const remaining = (totalFrames - frameIdx) / Math.max(0.1, speed);
-        const pct = Math.round((frameIdx / totalFrames) * 100);
-        return `${tag} ${pct}% | 帧${frameIdx}/${totalFrames} | ~${speed.toFixed(1)}帧/s | 剩余~${remaining.toFixed(0)}s`;
-      }
-      return null;
-    }
-    progressEl.textContent = `抽帧 ${totalFrames} 帧...`;
-    const BATCH = 32;
-    const frameFiles = [];
-    for (let batch = 0; batch < totalFrames; batch += BATCH) {
-      if (!state.exporting) break;
-      const end = Math.min(batch + BATCH, totalFrames);
-      for (let fi = batch; fi < end; fi++) {
-        if (!state.exporting) break;
-        await seekAll(exportStartTime + fi * frameInterval);
-        drawFrame();
-        const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.92));
-        const buf = new Uint8Array(await blob.arrayBuffer());
-        const fname = `frame${String(fi).padStart(5, '0')}.jpg`;
-        await ffmpeg.writeFile(fname, buf);
-        frameFiles.push(fname);
-      }
-      const pg = updateProgress(end, '抽帧:');
-      if (pg) progressEl.textContent = pg;
-      if (end % (BATCH * 4) === 0) await new Promise(r => setTimeout(r, 0));
-    }
-    if (frameFiles.length === 0) throw new Error('未提取到帧');
-    progressEl.textContent = `编码中 0%（共 ${frameFiles.length} 帧）...`;
-    const kbps = Math.round(bitrate / 1000);
-    const isSafari = /Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent);
-    const isFirefox = /Firefox/.test(navigator.userAgent);
-    let codecArgs;
-    if (isSafari) {
-      codecArgs = ['-c:v', 'hevc_videotoolbox', '-b:v', `${kbps}k`, '-tag:v', 'hvc1'];
-    } else if (isFirefox) {
-      codecArgs = ['-c:v', 'av1', '-crf', '30'];
-    } else {
-      codecArgs = ['-c:v', 'libx264', '-preset', 'fast', '-crf', '18'];
-    }
-    await ffmpeg.exec([
-      '-framerate', String(fps),
-      '-i', 'frame%05d.jpg',
-      ...codecArgs,
-      '-b:v', `${kbps}k`, '-maxrate', `${kbps * 2}k`, '-bufsize', `${kbps * 4}k`,
-      '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart',
-      'output.mp4'
-    ]);
-    const outputData = await ffmpeg.readFile('output.mp4');
-    const mp4Blob = new Blob([outputData.buffer], { type: 'video/mp4' });
+    const blob = await window.WebCodecsExport.exportComposite(inputs, {
+      width: vw, height: vh, fps, bitrate,
+      layout, videoCount,
+      durationSec: totalDuration,
+      onProgress: (stage, frac, info) => {
+        const pct = Math.min(100, Math.round(frac * 100));
+        if (stage === 'encode') {
+          const done = info && info.frame || 0, total = info && info.total || 0;
+          const elapsed = (performance.now() - renderStart) / 1000;
+          const speed = done / Math.max(0.1, elapsed);
+          progressEl.textContent = `编码中 ${pct}%（${done}/${total} 帧）· ~${speed.toFixed(1)}帧/s`;
+        } else if (stage === 'demux') {
+          progressEl.textContent = `解析视频 ${pct}%...`;
+        } else if (stage === 'mux') {
+          progressEl.textContent = '封装 MP4...';
+        }
+      },
+      shouldCancel: () => !state.exporting,
+    });
+
+    const mp4Blob = blob;
     downloadBlob(mp4Blob, 'mp4', layout);
     const elapsed = ((performance.now() - renderStart) / 1000).toFixed(0);
     progressEl.dataset.state = 'done';
-    progressEl.textContent = `✅ 导出完成 (${(mp4Blob.size / 1024 / 1024).toFixed(1)}MB MP4, ${canvas.width}x${canvas.height}, ${fps}fps, ${elapsed}s)`;
+    progressEl.innerHTML = `${icon('check')} 导出完成 (WebCodecs, ${(mp4Blob.size / 1024 / 1024).toFixed(1)}MB MP4, ${inputs.length > 1 ? '合成' : '单路'}, ${elapsed}s)`;
   } catch (err) {
-    console.error('导出失败:', err);
-    showAlert('导出失败', '视频导出过程中出错：' + err.message);
-    progressEl.textContent = '导出失败: ' + err.message;
+    if (err.message === 'EXPORT_CANCELLED') {
+      progressEl.textContent = '导出已取消';
+    } else {
+      console.error('导出失败:', err);
+      showAlert('导出失败', '视频导出过程中出错：' + err.message);
+      progressEl.textContent = '导出失败: ' + err.message;
+    }
   } finally {
-    exportVideos.forEach(v => { v.src = ''; v.load(); });
     exportBtn.disabled = false;
-    exportBtn.textContent = '📹 导出视频';
+    setBtnLabel(exportBtn, 'film', '导出视频');
     state.exporting = false;
   }
 }
-
 function downloadBlob(blob, ext, layout) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2383,7 +2577,7 @@ function generateLayoutSVG(count, layout) {
   } else if (layout === 'grid-4') {
     const slotW = (w - gap) / 2;
     const slotH = (h - gap) / 2;
-    const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+    const colors = SS_SERIES_COLORS;
     for (let r = 0; r < 2; r++) {
       for (let c = 0; c < 2; c++) {
         const i = r * 2 + c;
@@ -2592,7 +2786,7 @@ async function extractFrames(videoId, onFrameDone) {
       video.src = '';
       video.load();
       reject(new Error('视频加载超时'));
-    }, 30000))
+    }, VIDEO_LOAD_TIMEOUT_MS))
   ]);
   
   v.duration = video.duration;
@@ -2781,8 +2975,10 @@ let ssSyncEngine = null;        // SpeedScope 板块的同步引擎实例
 
 const ssState = {
   videos: [],           // [{id, file, url, name, duration}]
+  currentStep: 1,       // 当前向导步骤（顶部步骤条用）
   regions: {},          // {videoId: {distance: {x,y,w,h}, timer: {x,y,w,h}, speed: {x,y,w,h}}}
   speedUnit: 'kmh',     // 'kmh' or 'mph'
+  speedMode: 'display', // 'display' = 仪表虚速（OCR 原始读数）, 'real' = 按分段映射反算的真实速度
   speedData: {},        // {videoId: [{time, speed, distance}]}
   isPlaying: false,
   chartZoom: 1,
@@ -2930,11 +3126,20 @@ function ssRenderVideoList() {
   const container = document.getElementById('ss-videoList');
   const nextBtn1 = document.getElementById('ss-nextBtn1');
 
+  // 已有文件时上传区收缩
+  const uploadArea = document.getElementById('ss-uploadArea');
+  if (uploadArea) {
+    const has = ssState.videos.length > 0;
+    uploadArea.classList.toggle('has-files', has);
+    const ph = uploadArea.querySelector('.upload-placeholder p');
+    if (ph) ph.textContent = has ? '继续添加视频（至少 2 个，最多 4 个）' : '拖放视频文件到此处，或点击选择';
+  }
+
   container.innerHTML = ssState.videos.map((v, i) => `
     <div class="video-item">
       <video class="video-thumb" src="${v.url}" muted preload="auto" data-id="${v.id}"></video>
       <span class="video-name">${escapeHTML(v.name)}</span>
-      <button class="remove-btn" onclick="ssRemoveVideo('${v.id}')">✕</button>
+      <button class="remove-btn" onclick="ssRemoveVideo('${v.id}')" aria-label="移除 ${escapeHTML(v.name)}">${icon('x')}</button>
     </div>
   `).join('');
 
@@ -2988,6 +3193,8 @@ function ssRemoveVideo(id) {
 function ssGoToStep(step) {
   document.querySelectorAll('#page-speedscope .step').forEach(s => s.classList.add('hidden'));
   document.getElementById(`ss-step${step}`).classList.remove('hidden');
+  ssState.currentStep = step;
+  updateStepper('ss', step);
   // 切换步骤时滚动到顶部
   window.scrollTo(0, 0);
 
@@ -3104,7 +3311,7 @@ function ssInitRegionSelection() {
       
       <div class="ss-region-controls">
         <input type="range" id="ss-seek-${v.id}" min="0" max="100" value="10">
-        <button onclick="ssRandomSeek('${v.id}')">🎲 随机</button>
+        <button onclick="ssRandomSeek('${v.id}')">${icon('dice')}<span>随机</span></button>
       </div>
       
       <div class="ss-region-status">
@@ -3356,6 +3563,46 @@ function ssRandomSeek(videoId) {
   slider.value = (time / video.duration) * 100;
 }
 
+// ===== 平滑进度条 =====
+// 进度本身是离散更新的（每帧/每步一次），直接改 width 会一格一格地跳。
+// 这里用 rAF 把「显示值」按固定比例追向「目标值」，配合只前进的约束，
+// 既不会回退，也不会出现大跨度的瞬移；reset 时直接吸附到目标值。
+const _ssProgressAnim = new WeakMap();
+function ssProgressTo(fillEl, pct, opts = {}) {
+  if (!fillEl) return;
+  const target = Math.max(0, Math.min(100, Number(pct) || 0));
+  let st = _ssProgressAnim.get(fillEl);
+  if (!st) {
+    st = { cur: parseFloat(fillEl.style.width) || 0, target, raf: null };
+    _ssProgressAnim.set(fillEl, st);
+    fillEl.style.transition = 'none';   // 交给 rAF 插值，避免和 CSS transition 叠加
+  }
+  if (opts.reset) {
+    if (st.raf !== null) { cancelAnimationFrame(st.raf); st.raf = null; }
+    st.cur = target; st.target = target;
+    fillEl.style.width = target + '%';
+    fillEl.setAttribute('aria-valuenow', Math.round(target));
+    return;
+  }
+  if (target < st.target) return;        // 只前进，不后退
+  st.target = target;
+  fillEl.setAttribute('aria-valuenow', Math.round(target));
+  if (st.raf !== null) return;
+  const tick = () => {
+    st.raf = null;
+    const diff = st.target - st.cur;
+    if (diff <= 0.15) {
+      st.cur = st.target;
+      fillEl.style.width = st.cur.toFixed(2) + '%';
+      return;
+    }
+    st.cur += diff * 0.18;               // 约 0.25s 收敛，且每帧都有可见推进
+    fillEl.style.width = st.cur.toFixed(2) + '%';
+    st.raf = requestAnimationFrame(tick);
+  };
+  st.raf = requestAnimationFrame(tick);
+}
+
 // ===== SpeedScope 分析视频（片段对比模式） =====
 async function ssAnalyzeVideos() {
   // Concurrency guard: prevent overlapping scans
@@ -3408,12 +3655,11 @@ async function ssAnalyzeVideos() {
     </div>`;
   const ssProgressLabel = document.getElementById('ss-progressLabel');
   const ssProgressFill = document.getElementById('ss-progressFill');
-  // 单调递增的进度更新器：只前进不后退
+  // 单调递增的进度更新器：只前进不后退（宽度由 rAF 平滑插值）
   const ssProgressSet = (pct, label) => {
     if (ssProgressFill && pct >= (parseFloat(ssProgressFill.dataset.cur || '0'))) {
-      ssProgressFill.style.width = pct + '%';
-      ssProgressFill.setAttribute('aria-valuenow', pct);
       ssProgressFill.dataset.cur = String(pct);
+      ssProgressTo(ssProgressFill, pct);
     }
     if (ssProgressLabel && label) ssProgressLabel.textContent = label;
   };
@@ -3490,14 +3736,12 @@ async function ssAnalyzeVideos() {
   const segmentChartContainer = document.getElementById('ss-segmentChartContainer');
   const genBtns = document.querySelector('#page-speedscope .ss-export-btns');
   const scanSettings = document.getElementById('ssScanSettings');
-  const exportBtns = document.getElementById('ssExportBtns');
   if (segmentCompare) segmentCompare.classList.add('hidden');
   if (segmentNav) segmentNav.classList.add('hidden');
   if (segmentStats) segmentStats.classList.add('hidden');
   if (segmentChartContainer) segmentChartContainer.classList.add('hidden');
   if (genBtns) genBtns.classList.add('hidden');
   if (scanSettings) scanSettings.classList.add('hidden');
-  if (exportBtns) exportBtns.classList.add('hidden');
 
   // 复用已有的进度条元素（不重建容器，避免进度条从0重新开始）
   try {
@@ -3547,8 +3791,15 @@ async function ssAnalyzeVideos() {
     });
     const genBtns2 = document.querySelector('#page-speedscope .ss-export-btns');
     if (genBtns2 && anyMatch) { genBtns2.classList.remove('hidden'); genBtns2.style.display = ''; }
+    // 重新分析后必须把按钮本身也恢复：上一轮生成曲线时它被单独隐藏过
+    const genBtn2 = document.getElementById('ssGenSpeedCurveBtn');
+    if (genBtn2 && anyMatch) { genBtn2.classList.remove('hidden'); genBtn2.style.display = ''; genBtn2.disabled = false; }
     const scanSettings2 = document.getElementById('ssScanSettings');
     if (scanSettings2 && anyMatch) { scanSettings2.classList.remove('hidden'); scanSettings2.style.display = ''; }
+    const unitInline2 = document.querySelector('.ss-unit-inline');
+    if (unitInline2 && anyMatch) { unitInline2.classList.remove('hidden'); unitInline2.style.display = ''; }
+    const sampleInline2 = document.querySelector('.ss-sample-inline');
+    if (sampleInline2 && anyMatch) { sampleInline2.classList.remove('hidden'); sampleInline2.style.display = ''; }
     // 扫描完成后导出面板与"生成速度曲线"按钮一起显示
     const exportSection = document.getElementById('ssExportVideoSection');
     if (exportSection) { exportSection.classList.remove('hidden'); exportSection.style.display = ''; }
@@ -3710,8 +3961,9 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
   const rangeStart = ssState.segmentRange.start;
   const rangeEnd = ssState.segmentRange.end;
   const totalVideos = ssState.videos.length;
-  // 阶段权重：起点二分 45% + 终点二分 45% + 计时器读取 10%（每视频内部）
-  const STAGE_BINARY = 0.90, STAGE_TIMER = 0.10;
+  // 每个视频内部的阶段权重（0–1）：起点扫描 0–0.15、起点二分 0.15–0.45、
+  // 终点扫描 0.45–0.65、终点二分 0.65–0.90、边界锚定 0.90–0.97、计时器 0.97–1。
+  // 扫描/二分阶段每探测一帧都会回报一次，进度条因此能连续推进而不是只跳 4 次。
   // 把 [startPct, endPct] 映射到全局进度
   const span = (endPct || 100) - (startPct || 0);
   const mapPct = (videoIdx, stagePct) => {
@@ -3721,7 +3973,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
   };
   const setProgress = (pct, label) => {
     if (progressFn) { progressFn(pct, label); return; }
-    if (fillEl) { fillEl.style.width = pct + '%'; fillEl.setAttribute('aria-valuenow', pct); }
+    if (fillEl) ssProgressTo(fillEl, pct);
     if (labelEl) labelEl.textContent = label;
   };
 
@@ -3732,6 +3984,12 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
     if (!regions || !regions.distance || !regions.timer || !regions.speed) continue;
 
     const scanResult = { startFrame: null, endFrame: null, startTime: null, endTime: null, frames: [] };
+
+    // 把当前视频内部的阶段进度（0–1）映射到全局进度
+    const stagePct = (from, to, frac, label) => {
+      const f = Math.max(0, Math.min(1, Number(frac) || 0));
+      setProgress(mapPct(vi, from + (to - from) * f), label);
+    };
 
     // 创建临时video元素用于OCR扫描
     const video = document.createElement('video');
@@ -3747,7 +4005,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
         video.addEventListener('loadedmetadata', resolve);
         video.load();
       }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), 30000))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), VIDEO_LOAD_TIMEOUT_MS))
     ]);
 
     const duration = video.duration;
@@ -3793,23 +4051,42 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
       return best;
     }
 
-    // 二分查找第一个满足 cond 的帧（lo 帧不满足、hi 帧满足，null 视为不满足）；返回该帧的时间
-    async function binaryFind(low, high, cond) {
+    // 二分查找第一个满足 cond 的帧（lo 帧不满足、hi 帧满足，null 视为不满足）；返回该帧的时间。
+    // 插值二分混合：单调路程下优先按「值轴中点」对应的时间探测（斜率平稳时 2~4 次收敛到单帧），
+    // 端点值未知或无进展时回退纯二分——最坏仍是 log2(hi-lo) 次，精度语义不变。
+    async function binaryFind(low, high, cond, onProgress) {
       let loFrame = Math.round(low * fps);
       let hiFrame = Math.round(high * fps);
+      const span0 = Math.max(1, hiFrame - loFrame);   // 初始区间，用于换算「已收敛比例」
+      let loVal = null;   // lo 帧的已知值（若有）
+      let hiVal = null;   // hi 帧的已知值（若有）
+      let lastMid = -1;   // 防插值不进展（同帧重复探测）的兜底
       while (hiFrame - loFrame > 1) {
         checkAbort();
-        const midFrame = Math.round((loFrame + hiFrame) / 2);
+        let midFrame;
+        if (loVal !== null && hiVal !== null) {
+          // 值轴中点插值：target = (loVal+hiVal)/2 在 [loVal, hiVal] 上的线性位置
+          const target = (loVal + hiVal) / 2;
+          const frac = Math.abs(hiVal - loVal) < 1e-9 ? 0.5 : (target - loVal) / (hiVal - loVal);
+          midFrame = Math.round(loFrame + (hiFrame - loFrame) * Math.min(1, Math.max(0, frac)));
+          if (midFrame === lastMid) midFrame = Math.round((loFrame + hiFrame) / 2); // 无进展 → 纯二分
+        } else {
+          midFrame = Math.round((loFrame + hiFrame) / 2);
+        }
+        lastMid = midFrame;
         const p = await probeDistance(midFrame / fps);
-        if (p !== null && cond(p)) hiFrame = midFrame;
-        else loFrame = midFrame;
+        if (p !== null && cond(p)) { hiFrame = midFrame; hiVal = p; }
+        else { loFrame = midFrame; loVal = (p !== null ? p : null); }
+        // lo 侧探测失败会清掉插值依据（loVal=null），自动回退纯二分，直到端点值补齐
+        // 每探测一次回报「区间已收敛比例」，进度条据此连续推进
+        if (onProgress) onProgress(1 - (hiFrame - loFrame) / span0);
       }
       return hiFrame / fps;
     }
 
     // ===== 前向扫描 + 二分精确定位 =====
     // 视频开头/结尾常有加载/结算画面（路程不可读），不能直接对全片二分。
-    // 从前向后步进扫描：遇到可读路程值即记录，越过起点边界后，在可读采样点之间二分细化到单帧。
+    // 从前向后步进扫描：遇到可读路程值即记录，越过起点边界后，在可读采样点之间插值二分细化到单帧。
     setProgress(mapPct(vi, 0), `正在定位起点: ${v.name}`);
 
     // —— 起点：第一个 distance >= rangeStart 的帧 ——
@@ -3829,6 +4106,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
         step = 1;
       }
       t += step;
+      stagePct(0, 0.15, duration > 0 ? t / duration : 0, `正在定位起点: ${v.name}`);
     }
 
     if (startHiT === null) {
@@ -3836,36 +4114,93 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
       noMatchNames.push(v.name);
       continue;
     }
-    let startTime = await binaryFind(startLoT === null ? 0 : startLoT, startHiT, p => p >= rangeStart);
+    let startTime = await binaryFind(
+      startLoT === null ? 0 : startHiT - 1, startHiT, p => p >= rangeStart,
+      f => stagePct(0.15, 0.45, f, `正在定位起点: ${v.name}`)
+    );
 
-    // —— 终点：最后一个 distance <= rangeEnd 的帧 ——
-    setProgress(mapPct(vi, STAGE_BINARY * 0.5), `正在定位终点: ${v.name}`);
-    let endLoT = null;     // 最后一个可读且 <= rangeEnd 的采样时间
-    let endHiT = null;     // 第一个可读且 > rangeEnd 的采样时间
-    t = startTime;
-    while (t <= duration && endHiT === null) {
-      checkAbort();
-      const p = await probeDistance(t);
-      if (p !== null) {
-        if (p <= rangeEnd) endLoT = t;
-        else { endHiT = t; break; }
-      }
-      t += 2;              // 越过起点后路程上升较快，2s 步进足够
-    }
-
+    // —— 终点 ——
+    stagePct(0.45, 0.65, 0, `正在定位终点: ${v.name}`);
     let endTime;
-    if (endHiT === null) {
-      // 全程未超过 rangeEnd；若起点处就已 > rangeEnd（范围过窄），endLoT 为 null → endTime=startTime → 后续检查跳过
-      endTime = endLoT === null ? startTime : duration;
+    if (rangeEnd >= 100) {
+      // 快速路径：rangeEnd=100（默认值）时路程恒 <= 100，旧实现要步进到片尾逐点确认「没超」，
+      // 白花 ~duration/2s 次探测。终点 = 片尾前最后一个可读帧（结算画面不可读，通常 0~3 次探测）。
+      // 保险：若片尾读到的值异常地 > 100（叠圈/OCR 误读把两位数读成三位数），说明「<=100 的最后一帧」
+      // 不在片尾——回落一般路径按「第一个 > rangeEnd」精确截断。
+      let tail = Math.max(startTime, Math.floor((duration - frameDur) * fps) / fps);
+      let tailProbes = 0;
+      let tailVal = null;
+      while (tail > startTime && tailProbes < 12) {
+        checkAbort();
+        const p = await probeDistance(tail);
+        if (p !== null) { tailVal = p; break; }
+        tailProbes++;
+        tail = Math.max(startTime, tail - Math.max(frameDur, 0.5));
+        stagePct(0.45, 0.60, tailProbes / 12, `正在定位终点: ${v.name}`);
+      }
+      if (tailVal !== null && tailVal > 105) {
+        // 异常值：退回一般路径（从当前 tail 起步可少扫一段）
+        let endLoT = tail, endHiT = null;
+        const scanFrom = tail;
+        t = tail;
+        while (t <= duration && endHiT === null) {
+          checkAbort();
+          const p = await probeDistance(t);
+          if (p !== null) {
+            if (p <= rangeEnd) endLoT = t;
+            else { endHiT = t; break; }
+          }
+          t += 2;
+          stagePct(0.45, 0.60, (t - scanFrom) / Math.max(0.001, duration - scanFrom), `正在定位终点: ${v.name}`);
+        }
+        endTime = endHiT === null
+          ? endLoT
+          : Math.max(startTime, await binaryFind(endLoT, endHiT, p => p > rangeEnd,
+              f => stagePct(0.60, 0.90, f, `正在定位终点: ${v.name}`)) - frameDur);
+      } else {
+        endTime = Math.max(startTime, tail);
+      }
     } else {
-      // 先找第一个 distance > rangeEnd 的帧，再回退一帧 = 最后一个 <= rangeEnd 的帧
-      endTime = Math.max(startTime, await binaryFind(endLoT === null ? startTime : endLoT, endHiT, p => p > rangeEnd) - frameDur);
+      // 一般路径：最后一个 distance <= rangeEnd 的帧。先粗扫找括号，再插值二分细化。
+      let endLoT = null;   // 最后一个可读且 <= rangeEnd 的采样时间
+      let endHiT = null;   // 第一个可读且 > rangeEnd 的采样时间
+      let prevVal = null;
+      t = startTime;
+      while (t <= duration && endHiT === null) {
+        checkAbort();
+        const p = await probeDistance(t);
+        if (p !== null) {
+          if (p <= rangeEnd) {
+            endLoT = t;
+            // 插值跳跃：单调上升时按「距 rangeEnd 的值差 ÷ 平均斜率」跳到边界附近
+            // （上限 3s 防斜率失真；落点不可读时仍按固定步进兜底）
+            if (prevVal !== null && p > prevVal) {
+              const slope = (p - prevVal) / Math.max(0.5, t - (t - 2));
+              const jump = Math.min(3, Math.max(0, (rangeEnd - p) / Math.max(1e-6, slope)));
+              if (jump >= 1) t += jump - 2; // 抵消本轮固定的 +2
+            }
+            prevVal = p;
+          } else { endHiT = t; break; }
+        }
+        t += 2;
+        stagePct(0.45, 0.60, duration > startTime ? Math.min(1, (t - startTime) / (duration - startTime)) : 1, `正在定位终点: ${v.name}`);
+      }
+
+      if (endHiT === null) {
+        // 全程未超过 rangeEnd；若起点处就已 > rangeEnd（范围过窄），endLoT 为 null → endTime=startTime → 后续检查跳过
+        endTime = endLoT === null ? startTime : endLoT;
+      } else {
+        // 先找第一个 distance > rangeEnd 的帧，再回退一帧 = 最后一个 <= rangeEnd 的帧
+        endTime = Math.max(startTime, await binaryFind(endLoT === null ? startTime : endLoT, endHiT, p => p > rangeEnd,
+          f => stagePct(0.60, 0.90, f, `正在定位终点: ${v.name}`)) - frameDur);
+      }
     }
 
     // ===== 边界精确锚定：起点=首个显示 rangeStart 的帧，终点=最后一个显示 rangeEnd 的帧 =====
     // 游戏路程每个值都停留超过一帧，故 rangeStart / rangeEnd 必有其帧。
     // 二分可能因单帧 OCR 误读落在相邻值的帧上（如 30 被读成 33、5 被读成 4）。
-    // 利用多数确认 + 值停留多帧的性质，把边界锚定到实际显示 rangeStart / rangeEnd 的帧。
+    // 多数确认只用在「最终边界帧」上——回溯/推进的每一步读到的就是相邻帧真值，无需逐帧三连测。
+    stagePct(0.90, 0.97, 0, `正在校正边界: ${v.name}`);
     // —— 起点：向前回溯到第一个多数值 >= rangeStart 的帧 ——
     let startVal = await confirmDistance(startTime);
     while (startTime > 0) {
@@ -3903,7 +4238,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
       continue;
     }
 
-    setProgress(mapPct(vi, STAGE_BINARY), `正在读取计时器: ${v.name}`);
+    stagePct(0.97, 1, 0, `正在读取计时器: ${v.name}`);
 
     console.log(`[片段扫描] ${v.name}: 精确定位完成, ${startTime.toFixed(3)}s - ${endTime.toFixed(3)}s`);
 
@@ -3913,7 +4248,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
     await ssSeekVideo(video, endTime);
     const endTimerVal = ssParseTimerText((await ssEnqueueOCR(video, regions.timer, 'timer')).value);
 
-    setProgress(mapPct(vi, 1.0), `正在读取计时器: ${v.name}`);
+    stagePct(0.97, 1, 1, `正在读取计时器: ${v.name}`);
 
     // 构造 scanResult：只保存起始帧和结束帧
     scanResult.startFrame = 0;
@@ -3940,52 +4275,6 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
   return noMatchNames;
 }
 
-// ===== ffmpeg.wasm 片段裁剪：把 [startTime, endTime] 裁成独立小片段 =====
-let ssTrimFFmpeg = null;
-let ssTrimLoading = null;
-
-async function ssGetTrimFFmpeg() {
-  if (ssTrimFFmpeg) return ssTrimFFmpeg;
-  if (ssTrimLoading) return ssTrimLoading;
-  ssTrimLoading = (async () => {
-    const { FFmpeg } = FFmpegWASM;
-    const ffmpeg = new FFmpeg();
-    await ffmpeg.load({
-      coreURL: await toBlobURL(`${FFMPEG_LOCAL}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${FFMPEG_LOCAL}/ffmpeg-core.wasm`, 'application/wasm'),
-    });
-    ssTrimFFmpeg = ffmpeg;
-    ssTrimLoading = null;
-    return ffmpeg;
-  })();
-  return ssTrimLoading;
-}
-
-async function ssTrimSegment(v, startTime, endTime) {
-  const ffmpeg = await ssGetTrimFFmpeg();
-  const inName = `ss-trim-in-${v.id}.mp4`;
-  const outName = `ss-trim-out-${v.id}.mp4`;
-  const fileBuf = await v.file.arrayBuffer();
-  await ffmpeg.writeFile(inName, new Uint8Array(fileBuf));
-  const dur = Math.max(0.05, endTime - startTime);
-  // 重编码保证 seek 精确（-ss 在 -i 前 + 非 copy 模式时 ffmpeg 会解码到精确帧）
-  await ffmpeg.exec([
-    '-ss', startTime.toFixed(3),
-    '-i', inName,
-    '-t', dur.toFixed(3),
-    '-c:v', 'libx264',
-    '-preset', 'ultrafast',
-    '-crf', '23',
-    '-c:a', 'aac',
-    '-b:a', '96k',
-    '-movflags', '+faststart',
-    '-y', outName
-  ]);
-  const out = await ffmpeg.readFile(outName);
-  await ffmpeg.deleteFile(inName);
-  await ffmpeg.deleteFile(outName);
-  return URL.createObjectURL(new Blob([out.buffer], { type: 'video/mp4' }));
-}
 
 // ===== 显示片段对比界面 =====
 function ssDisplaySegmentComparison() {
@@ -3993,7 +4282,7 @@ function ssDisplaySegmentComparison() {
   const navEl = document.getElementById('ss-segmentNav');
   if (!container) return;
 
-  const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+  const colors = SS_SERIES_COLORS;
 
   // 找到所有视频中最大的帧数
   let maxFrames = 0;
@@ -4125,13 +4414,13 @@ function ssInitSegmentPlayer() {
     onEnd: () => {
       ssState.segmentPlaying = false;
       const b = document.getElementById('ssPlayBtn');
-      if (b) { b.textContent = '▶ 播放'; b.classList.remove('active-play'); }
+      if (b) { setBtnLabel(b, 'play', '播放'); b.classList.remove('active-play'); }
     },
     onStateChange: (playing) => {
       ssState.segmentPlaying = playing;
       const b = document.getElementById('ssPlayBtn');
       if (b) {
-        b.textContent = playing ? '⏸ 暂停' : '▶ 播放';
+        setBtnLabel(b, playing ? 'pause' : 'play', playing ? '暂停' : '播放');
         b.classList.toggle('active-play', playing);
       }
     }
@@ -4164,7 +4453,7 @@ function ssSegmentTogglePlay() {
   if (ssState.segmentPlaying) {
     if (ssSyncEngine) ssSyncEngine.pause();
     ssState.segmentPlaying = false;
-    btn.textContent = '▶ 播放';
+    setBtnLabel(btn, 'play', '播放');
     btn.classList.remove('active-play');
   } else {
     if (!ssSyncEngine) ssInitSegmentPlayer();
@@ -4206,7 +4495,7 @@ function ssSegmentSeek(rawVal) {
     if (ssSyncEngine) ssSyncEngine.pause();
     ssState.segmentPlaying = false;
     const btn = document.getElementById('ssPlayBtn');
-    if (btn) { btn.textContent = '▶ 播放'; btn.classList.remove('active-play'); }
+    if (btn) { setBtnLabel(btn, 'play', '播放'); btn.classList.remove('active-play'); }
   }
 }
 
@@ -4408,18 +4697,10 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
   const rangeStart = ssState.segmentRange.start;
   const rangeEnd = ssState.segmentRange.end;
   const PARALLEL_WORKERS = 8;
-  // 统计实际会扫描的视频数（有完整 region 且已有 scanResult 的）
-  const totalVideos = ssState.videos.filter(v => {
-    const r = ssState.regions[v.id];
-    if (!r || !r.distance || !r.timer || !r.speed) return false;
-    const ex = ssState.scanResults[v.id];
-    return !!(ex && ex.startTime !== null && ex.endTime !== null);
-  }).length || 1;
   const span = (endPct || 100) - (startPct || 0);
-  const mapPct = (videoIdx, stagePct) => Math.round((startPct || 0) + videoIdx * (span / totalVideos) + stagePct * (span / totalVideos));
   const setProgress = (pct, label) => {
     if (progressFn) { progressFn(pct, label); return; }
-    if (fillEl) { fillEl.style.width = pct + '%'; fillEl.setAttribute('aria-valuenow', pct); }
+    if (fillEl) ssProgressTo(fillEl, pct);
     if (labelEl) labelEl.textContent = label;
   };
 
@@ -4448,6 +4729,27 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
   const isAndroid = /Android/i.test(navigator.userAgent);
   const useTauri = !!(window.__TAURI__ && window.__TAURI__.core);
   const useFFmpeg = isAndroid || useTauri;
+
+  // 进度映射：原生路径先抽帧（占前 15%），再逐帧 OCR（占剩余 85%）；
+  // 浏览器路径没有抽帧阶段，OCR 直接铺满整段。
+  // 注意：所有视频是 lockstep 同步推进的，阶段进度必须铺满整段，不能再按视频数均分。
+  const EXTRACT_SHARE = useFFmpeg ? 0.15 : 0;
+  const clamp01 = (x) => Math.min(1, Math.max(0, Number(x) || 0));
+  const mapExtract = (frac) => Math.round((startPct || 0) + clamp01(frac) * span * EXTRACT_SHARE);
+  const mapOcr = (frac) => Math.round((startPct || 0) + (EXTRACT_SHARE + clamp01(frac) * (1 - EXTRACT_SHARE)) * span);
+
+  // 扫描期间的实时绘制参数：x 轴固定为「计划总时长」，y 轴固定为预设上限，
+  // 这样两条曲线只会同步向右延伸，不会因为坐标轴反复重算而整体缩放/平移。
+  const plannedMaxX = Math.max(0.5, ...scanJobs.map(j => j.endTime - j.startTime));
+  _ssSettle = null;   // 新一轮扫描立即取消上一轮结束时的范围过渡，避免两套范围互相覆盖
+  _ssLiveOpts = {
+    xMax: plannedMaxX,
+    yMax: ssSpeedAxisMax(),
+  };
+  _ssLastLiveDraw = 0;
+  _ssAnimHeadCurrentX = null;
+  _ssAnimHeadTargetX = null;
+  if (_ssAnimHeadRaf !== null) { cancelAnimationFrame(_ssAnimHeadRaf); _ssAnimHeadRaf = null; }
 
   // --- Android/Desktop FFmpeg 路径：批量提取帧 → 并行 OCR ---
   if (useFFmpeg) {
@@ -4482,6 +4784,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       const localPath = v.nativePath || '';
       allJobState.push({
         vi, v, regions, startTime, endTime, fps, timestamps, localPath, fineResults: [],
+        lastIdx: -1,     // 已处理到的采样点下标（比例推进时用于去重）
       });
     }
 
@@ -4500,7 +4803,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
           j.reject(new Error('抽帧无响应（30秒无回调，已取消）'));
         }
         pendingExtracts.clear();
-      }, 30000);
+      }, NATIVE_TASK_TIMEOUT_MS);
     };
     window.__onNativeExtract = (payload) => {
       const j = pendingExtracts.get(payload.jobId);
@@ -4520,18 +4823,20 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       const jobId = ++extractSeq;
       pendingExtracts.set(jobId, {
         resolve, reject,
-        // 进度条留给 OCR 阶段单调推进，抽帧只更新标签文字
+        // 抽帧占进度的前 15%（安卓有原生回调；桌面无回调时只更新文案）
         onPct: (p) => {
           extractPcts[vi] = p;
           const tracked = allJobState.filter(x => x.localPath);
           const avg = Math.round(tracked.reduce((s, x) => s + (extractPcts[x.vi] || 0), 0) / Math.max(1, tracked.length));
-          setProgress(mapPct(0, 0), `抽帧中（多视频并行）${avg}%`);
+          const pct = mapExtract(avg / 100);
+          setProgress(pct, `抽帧中（多视频并行）· 总进度 ${pct}%`);
         },
       });
       const ok = NativeBridge.extractSpeedFramesAsync(jobId, localPath, JSON.stringify(timestamps), prefix);
       if (!ok) { pendingExtracts.delete(jobId); reject(new Error('抽帧提交失败')); }
     });
 
+    setProgress(mapExtract(0), '正在抽帧（多视频并行）...');
     if (isAndroid) kickExtractWd();
     const extractPromises = allJobState.map(async (job) => {
       const { v, localPath, timestamps, vi } = job;
@@ -4565,18 +4870,30 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
     // 3. 并行 OCR 所有帧（多视频同步推进）
     const maxSteps = Math.max(...allJobState.map(j => j.timestamps.length));
 
+    // 比例推进：每个视频都把同一个 step 映射到自己采样序列的对应比例位置。
+    // 这样两条曲线在任意时刻都处于各自的同一进度，不会出现一条已经跑完、另一条还差一截。
+    const idxFor = (job, step) => {
+      const n = job.timestamps.length;
+      if (n <= 1) return 0;
+      return Math.round(step * (n - 1) / Math.max(1, maxSteps - 1));
+    };
+
     for (let step = 0; step < maxSteps; step++) {
       checkAbort();
 
       // 所有视频并行处理当前帧
       await Promise.all(allJobState.map(async (job) => {
         const { v, vi, regions, startTime, endTime, fps, timestamps, fineResults } = job;
-        if (!job.extractOk || step >= timestamps.length) return;
+        if (!job.extractOk || timestamps.length === 0) return;
 
-        const time = timestamps[step];
+        const idx = idxFor(job, step);
+        if (idx <= job.lastIdx) return;   // 采样点较少的视频同一步会重复命中同一帧
+        job.lastIdx = idx;
+
+        const time = timestamps[idx];
         const fNum = Math.round(time * fps);
         // 原生抽帧输出 JPEG（缩放到 ≤960px），比 PNG 编码/解码快一个量级
-        const frameName = `v${vi}_${String(step + 1).padStart(4, '0')}.jpg`;
+        const frameName = `v${vi}_${String(idx + 1).padStart(4, '0')}.jpg`;
         const framePath = `${speedFramesDir}/${frameName}`;
 
         // 加载帧图 → canvas → OCR
@@ -4626,14 +4943,16 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
         ssState.speedData[job.v.id] = ssState.scanResults[job.v.id].frames;
       }
 
-      // 进度
+      // 进度：取所有视频中进度最慢的那个（比例推进下它们基本一致）
       const slowestPct = allJobState.reduce((min, job) => {
-        return Math.min(min, Math.min(1, (step + 1) / job.timestamps.length));
+        const n = Math.max(1, job.timestamps.length - 1);
+        return Math.min(min, Math.max(0, job.lastIdx) / n);
       }, 1);
-      setProgress(mapPct(0, slowestPct), `FFmpeg识别速度: ${allJobState.map(j => j.v.name).join('+')}`);
+      setProgress(mapOcr(slowestPct), `FFmpeg识别速度: ${allJobState.map(j => j.v.name).join('+')}`);
 
-      // 刷新图表
-      if (step % 3 === 0 || step === maxSteps - 1) {
+      const nowDraw = performance.now();
+      if (nowDraw - _ssLastLiveDraw >= 70 || step === maxSteps - 1) {
+        _ssLastLiveDraw = nowDraw;
         try {
           const chartContainer = document.getElementById('ss-segmentChartContainer');
           if (chartContainer && chartContainer.style.display !== 'none') ssDrawChart({ filterZeroSpeed: true });
@@ -4674,7 +4993,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
     document.body.appendChild(video);
     await Promise.race([
       new Promise(resolve => { video.addEventListener('loadedmetadata', resolve); video.load(); }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), 30000))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), VIDEO_LOAD_TIMEOUT_MS))
     ]);
 
     // 每视频 worker 视频元素封顶 2：多视频并行时解码会话过多会耗尽浏览器解码器（大量 seek 后停滞）
@@ -4689,7 +5008,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       document.body.appendChild(wv);
       await Promise.race([
         new Promise(resolve => { wv.addEventListener('loadedmetadata', resolve, { once: true }); wv.load(); }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), 30000))
+        new Promise((_, reject) => setTimeout(() => reject(new Error('视频加载超时')), VIDEO_LOAD_TIMEOUT_MS))
       ]);
       workers.push(wv);
     }
@@ -4701,6 +5020,7 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
     allJobState.push({
       vi, v, regions, startTime, endTime, fps, startFrame, endFrame,
       video, workers, workerCaches, frameNumbers, fineResults: [],
+      lastIdx: -1,
     });
   }
 
@@ -4713,8 +5033,13 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
     await Promise.all(allJobState.map(async (job) => {
       const { v, regions, startTime, endTime, fps, startFrame, endFrame, workers, workerCaches, frameNumbers, fineResults } = job;
       const batchPromises = [];
-      for (let idx = 0; idx < workersPerVideo && step + idx < frameNumbers.length; idx++) {
-        const frameNum = frameNumbers[step + idx];
+      // 比例推进：所有视频按各自采样点总数等比取点，保证两条曲线同步到达终点
+      const baseIdx = frameNumbers.length <= 1 ? 0 : Math.round(step * (frameNumbers.length - 1) / Math.max(1, maxSteps - 1));
+      for (let k = 0; k < workersPerVideo; k++) {
+        const idx = baseIdx + k;
+        if (idx >= frameNumbers.length || idx <= job.lastIdx) continue;
+        job.lastIdx = idx;
+        const frameNum = frameNumbers[idx];
         const time = Math.min(frameNum / fps, endTime);
         const wv = workers[idx % workers.length];
         batchPromises.push((async () => {
@@ -4768,15 +5093,23 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       ssState.speedData[job.v.id] = ssState.scanResults[job.v.id].frames;
     }
 
+    // 进度：按各视频实际处理到的采样点比例取最慢者
     const slowestPct = allJobState.reduce((min, job) => {
-      return Math.min(min, Math.min(1, (step + workersPerVideo) / job.frameNumbers.length));
+      const n = Math.max(1, job.frameNumbers.length - 1);
+      return Math.min(min, Math.max(0, job.lastIdx) / n);
     }, 1);
-    setProgress(mapPct(0, slowestPct), `正在识别速度: ${allJobState.map(j => j.v.name).join('+')}`);
+    // 显示「第 N/M 步」：用户能据此估剩余时间（每步约 1 个采样点）
+    const doneSteps = Math.min(maxSteps, step + workersPerVideo);
+    setProgress(mapOcr(slowestPct), `正在识别速度 ${doneSteps}/${maxSteps}：${allJobState.map(j => j.v.name).join('+')}`);
 
-    try {
-      const chartContainer = document.getElementById('ss-segmentChartContainer');
-      if (chartContainer && chartContainer.style.display !== 'none') ssDrawChart({ filterZeroSpeed: true });
-    } catch (e) { console.warn('[全量扫描] 图表刷新失败:', e && e.message || e); }
+    const nowDraw = performance.now();
+    if (nowDraw - _ssLastLiveDraw >= 70 || step >= maxSteps - workersPerVideo) {
+      _ssLastLiveDraw = nowDraw;
+      try {
+        const chartContainer = document.getElementById('ss-segmentChartContainer');
+        if (chartContainer && chartContainer.style.display !== 'none') ssDrawChart({ filterZeroSpeed: true });
+      } catch (e) { console.warn('[全量扫描] 图表刷新失败:', e && e.message || e); }
+    }
   }
 
   } finally {
@@ -4789,6 +5122,16 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
 
   } finally {
     ssState.scanning = false;
+    // 扫描结束：解除实时绘制锁定，并启动 350ms 范围过渡（避免收尾时曲线突然缩放）
+    const liveX = _ssLiveOpts ? _ssLiveOpts.xMax : null;
+    // Y 轴是固定量程，取当前模式的上限即可（过渡时纵向保持不变）
+    const liveY = ssSpeedAxisMax();
+    _ssLiveOpts = null;
+    _ssLastLiveDraw = 0;
+    _ssAnimHeadCurrentX = null;
+    _ssAnimHeadTargetX = null;
+    if (_ssAnimHeadRaf !== null) { cancelAnimationFrame(_ssAnimHeadRaf); _ssAnimHeadRaf = null; }
+    if (liveX && liveY) ssStartSettle(liveX, liveY);
   }
 }
 
@@ -4847,18 +5190,18 @@ function ssExtractSpeedValue(raw) {
   const digits = raw.replace(/[^0-9]/g, '');
   if (!digits) return null;
 
-  // 1-3位数字：直接使用（Asphalt9 典型范围 30-420 km/h）
+  // 1-3位数字：直接使用（Asphalt9 仪表上限 600 km/h，低值常见 30 以上）
   if (digits.length <= 3) {
     const v = parseInt(digits);
-    return (v >= 30 && v <= 420) ? String(v) : null;
+    return (v >= 30 && v <= 600) ? String(v) : null;
   }
 
   // 4位以上：OCR把字母误读为数字，用滑动窗口找最佳3位数
-  // Asphalt9速度典型范围：60-400 km/h
+  // Asphalt9 仪表速度范围：60-600 km/h
   const candidates3 = [];
   for (let i = 0; i <= digits.length - 3; i++) {
     const val = parseInt(digits.slice(i, i + 3));
-    if (val >= 60 && val <= 400) candidates3.push(val);
+    if (val >= 60 && val <= 600) candidates3.push(val);
   }
 
   // 优先选择最接近典型速度范围(100-350)的候选值
@@ -4976,23 +5319,54 @@ let _ssAnimHeadTargetX = null;    // 目标 headX（像素）
 let _ssAnimHeadCurrentX = null;   // 当前 headX（像素），插值中
 let _ssAnimHeadLastT = 0;         // 上次动画时间戳
 let _ssAnimHeadRaf = null;        // rAF id
+// 扫描进行中的实时绘制参数：{ xMax, yMax }
+// 非空表示「正在扫描」——此时坐标范围锁定，曲线只会向右延伸，不会整体缩放抖动。
+let _ssLiveOpts = null;
+let _ssLastLiveDraw = 0;          // 实时重绘节流时间戳
+// 扫描结束后的范围过渡动画：{ start, fromX, fromY }
+let _ssSettle = null;
+
+/** 从扫描锁定范围平滑过渡到成品自适应范围（约 350ms） */
+function ssStartSettle(fromX, fromY) {
+  _ssSettle = { start: performance.now(), fromX, fromY };
+  const tick = () => {
+    if (!_ssSettle) return;
+    try { ssDrawChart(); } catch (_) {}
+    if (_ssSettle) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
 let _ssAnimPrevCounts = {};       // {videoId: count}  上次绘制的点数，用于计算新增段
 let _ssAnimFadeStart = {};        // {videoId: timestamp}  新增段的淡入开始时间
 
 function ssAnimateScanHead() {
-  if (_ssAnimHeadTargetX === null || _ssAnimHeadCurrentX === null) return;
+  if (_ssAnimHeadTargetX === null || _ssAnimHeadCurrentX === null) {
+    _ssAnimHeadRaf = null;   // 清空句柄，后续绘制才能重新启动动画
+    return;
+  }
   if (Math.abs(_ssAnimHeadTargetX - _ssAnimHeadCurrentX) < 0.5) {
     _ssAnimHeadCurrentX = _ssAnimHeadTargetX;
+    _ssAnimHeadRaf = null;   // 收敛后同样清空，目标再次前进时会被重新拉起
     return;
   }
   const now = performance.now();
   const dt = Math.min(64, now - _ssAnimHeadLastT); // 上限64ms防跳变
   _ssAnimHeadLastT = now;
-  // 指数平滑：每秒收敛到目标 ~85%（看起来连贯不抖）
-  const k = 1 - Math.pow(0.0015, dt / 1000);
-  _ssAnimHeadCurrentX += (_ssAnimHeadTargetX - _ssAnimHeadCurrentX) * k;
-  // 重绘（仅动画 head）
-  try { ssDrawChart(); } catch (_) {}
+  // 固定速度追赶（900px/s）：目标每步都在前进，指数平滑会持续滞后；
+  // 固定速度能快速跟上，同时仍比「直接跳到目标」平顺。
+  const diff = _ssAnimHeadTargetX - _ssAnimHeadCurrentX;
+  const maxStep = 900 * (dt / 1000);
+  if (Math.abs(diff) <= maxStep) {
+    _ssAnimHeadCurrentX = _ssAnimHeadTargetX;
+  } else {
+    _ssAnimHeadCurrentX += Math.sign(diff) * maxStep;
+  }
+  // 重绘（仅动画 head）；节流到 ~30fps，避免安卓上整图重绘过重
+  const now2 = performance.now();
+  if (now2 - _ssLastLiveDraw >= 33) {
+    _ssLastLiveDraw = now2;
+    try { ssDrawChart(); } catch (_) {}
+  }
   _ssAnimHeadRaf = requestAnimationFrame(ssAnimateScanHead);
 }
 
@@ -5019,7 +5393,7 @@ function ssChartSize(canvas) {
   const dpr = window.devicePixelRatio || 1;
   // 宽度跟随父容器，高度固定 400px —— 绝不从 parent 读高度，避免 canvas→parent→canvas 死循环
   const w = Math.floor(canvas.parentElement.getBoundingClientRect().width) || 800;
-  const h = 400;
+  const h = w < 520 ? 240 : (w < 900 ? 320 : 400);
   if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -5027,6 +5401,64 @@ function ssChartSize(canvas) {
   canvas.style.width = w + 'px';
   canvas.style.height = h + 'px';
   return { w, h, dpr };
+}
+
+// ===== 仪表虚速 ↔ 真实速度 =====
+// 游戏内实测的分段线性映射（以 km/h 定义）：仪表读数不是真实速度乘固定倍数，
+// 而是逐段使用不同斜率，所以反算必须按区间处理。
+// 每条记录 = 一个断点（dash 仪表读数 / real 真实速度），slope 是该断点到下一断点的斜率。
+// 断点：真实 0/100/200/300/350 → 仪表 0/100/235/420/550（真实 400 处约 599）
+const SS_SPEED_MAP = [
+  { dash: 0,   real: 0,   slope: 1.00 },
+  { dash: 100, real: 100, slope: 1.35 },
+  { dash: 235, real: 200, slope: 1.85 },
+  { dash: 420, real: 300, slope: 2.60 },
+  { dash: 550, real: 350, slope: 0.98 },
+];
+
+// 仪表读数 → 真实速度（按当前单位互转；映射本身以 km/h 定义）
+function ssDashToReal(v) {
+  if (typeof v !== 'number' || !isFinite(v) || v <= 0) return v;
+  const k = ssState.speedUnit === 'mph' ? 1.609344 : 1;
+  const d = v * k;                       // → km/h
+  let real = d;
+  for (let i = SS_SPEED_MAP.length - 1; i >= 0; i--) {
+    const seg = SS_SPEED_MAP[i];
+    if (d >= seg.dash) { real = seg.real + (d - seg.dash) / seg.slope; break; }
+  }
+  return real / k;                       // → 当前单位
+}
+
+// 按当前模式取一条曲线的数据：虚速原样返回，真实速度逐点反算
+function ssSeriesFor(id) {
+  const arr = ssState.speedData[id];
+  if (ssState.speedMode !== 'real' || !Array.isArray(arr)) return arr;
+  return arr.map(d => (d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0)
+    ? Object.assign({}, d, { speed: ssDashToReal(d.speed) })
+    : d);
+}
+
+// 当前模式下 Y 轴上限：虚速与真实速度都按游戏上限 600（mph 375），保证两种模式刻度一致
+function ssSpeedAxisMax() {
+  return ssState.speedUnit === 'mph' ? 375 : 600;
+}
+
+// 同步切换控件的选中态
+function ssSyncSpeedModeUI(m) {
+  document.querySelectorAll('#ssSpeedModeToggle .ss-speed-mode-btn').forEach(btn => {
+    const on = btn.dataset.mode === m;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+// 切换速度显示模式（默认虚速）
+function ssSetSpeedMode(mode) {
+  const m = mode === 'real' ? 'real' : 'display';
+  if (ssState.speedMode === m) return;
+  ssState.speedMode = m;
+  ssSyncSpeedModeUI(m);
+  ssDrawChart({ filterZeroSpeed: true });
 }
 
 function ssDrawChart(opts = {}) {
@@ -5043,28 +5475,36 @@ function ssDrawChart(opts = {}) {
   const theme = ssChartColors();
 
   // 内边距
-  const padding = { top: 30, right: 30, bottom: 50, left: 70 };
+  const compact = width < 520;
+  const padding = { top: compact ? 22 : 30, right: compact ? 14 : 30, bottom: compact ? 40 : 50, left: compact ? 42 : 70 };
   const chartW = width - padding.left - padding.right;
   const chartH = height - padding.top - padding.bottom;
 
-  // 背景
-  ctx.fillStyle = theme.bg;
+  // 背景：与卡片同色，避免画布在卡片里呈现一块突兀的深色矩形
+  ctx.fillStyle = theme.bgCard;
   ctx.fillRect(0, 0, width, height);
 
   // 收集所有数据点确定范围（数据已是相对时间，X=0 对应各视频起点）
   let allData = [];
   const videoIds = Object.keys(ssState.speedData);
-  const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+  const colors = SS_SERIES_COLORS;
   const filterZero = opts.filterZeroSpeed === true;
+  // 当前速度模式对应的曲线数据（虚速 / 真实速度）
+  const seriesMap = {};
+  videoIds.forEach(id => { seriesMap[id] = ssSeriesFor(id); });
 
   console.log('[SpeedScope] ssDrawChart: videoIds =', videoIds, 'speedData keys =', Object.keys(ssState.speedData));
 
+  // 扫描进行中：扫描头取「已经真正画出来的最右端」，而不是扫描线程读到的时间。
+  // 这样即使某帧 OCR 失败被过滤，头也不会跑到曲线前面去。
+  let liveTipTime = 0;
   videoIds.forEach(id => {
-    const data = ssState.speedData[id];
+    const data = seriesMap[id];
     if (data && data.length > 0) {
       // 只保留 speed > 0 的有效数据点
       const valid = data.filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
       allData = allData.concat(valid);
+      for (const p of valid) { if (p.time > liveTipTime) liveTipTime = p.time; }
     }
   });
 
@@ -5089,12 +5529,31 @@ function ssDrawChart(opts = {}) {
     if (d.speed > maxSpeed) maxSpeed = d.speed;
   });
 
-  // 添加边距 — Y轴从0开始
-  if (!isFinite(minSpeed) || !isFinite(maxSpeed)) {
-    minSpeed = 0; maxSpeed = 60;
-  }
+  // Y 轴始终固定为游戏速度上限：虚速与真实速度都是 0–600（mph 375）。
+  // 这样扫描过程中、成品曲线、以及两种速度模式之间的纵向刻度完全一致，不会二次缩放。
   minSpeed = 0;
-  maxSpeed = maxSpeed * 1.05 || 60;
+  maxSpeed = ssSpeedAxisMax();
+
+  // X 轴的数据自适应范围（成品目标值）——在套用扫描锁定之前保存
+  const fitMaxX = maxX;
+  const fitMaxSpeed = maxSpeed;
+
+  // 扫描进行中：锁定坐标范围，让曲线「向右延伸」而不是每次重绘都重新缩放/平移。
+  // x 轴固定为计划总时长、y 轴固定为预设上限（不再随已识别数据增长而抖动）。
+  if (_ssLiveOpts) {
+    if (_ssLiveOpts.xMax > 0) { minX = 0; maxX = _ssLiveOpts.xMax; }
+  }
+
+  // 扫描结束后的收尾过渡：X 轴从「扫描锁定的计划时长」平滑过渡到「实际数据时长」，
+  // 避免扫描一结束曲线整体突然横向缩放一次（约 350ms，smoothstep）。Y 轴固定，不参与过渡。
+  if (_ssSettle) {
+    const t = Math.min(1, (performance.now() - _ssSettle.start) / 350);
+    const e = t * t * (3 - 2 * t);
+    maxX = _ssSettle.fromX + (fitMaxX - _ssSettle.fromX) * e;
+    maxSpeed = _ssSettle.fromY + (fitMaxSpeed - _ssSettle.fromY) * e;
+    if (t >= 1) _ssSettle = null;
+  }
+
   const xMargin = (maxX - minX) * 0.05 || 0.5;
   minX = Math.max(0, minX - xMargin);
   maxX = maxX + xMargin;
@@ -5134,7 +5593,7 @@ function ssDrawChart(opts = {}) {
   const legendItems = [];
   const now = performance.now();
   videoIds.forEach((id, i) => {
-    const data = ssState.speedData[id];
+    const data = seriesMap[id];
     if (!data || data.length === 0) return;
     // 只保留 speed > 0 的有效数据点
     const validData = data.filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
@@ -5174,7 +5633,7 @@ function ssDrawChart(opts = {}) {
 
   // 绘制坐标轴标签
   ctx.fillStyle = theme.axisLabel;
-  ctx.font = '12px system-ui, sans-serif';
+  ctx.font = `${compact ? 10 : 12}px system-ui, sans-serif`;
   ctx.textAlign = 'center';
   const xLabel = '时间 (s)';
   ctx.fillText(xLabel, padding.left + chartW / 2, height - 10);
@@ -5182,7 +5641,7 @@ function ssDrawChart(opts = {}) {
   ctx.save();
   ctx.translate(15, padding.top + chartH / 2);
   ctx.rotate(-Math.PI / 2);
-  const speedLabel = ssState.speedUnit === 'mph' ? 'SPEED (MPH)' : 'SPEED (KM/H)';
+  const speedLabel = (ssState.speedMode === 'real' ? 'REAL SPEED' : 'SPEED') + (ssState.speedUnit === 'mph' ? ' (MPH)' : ' (KM/H)');
   ctx.fillText(speedLabel, 0, 0);
   ctx.restore();
 
@@ -5190,6 +5649,10 @@ function ssDrawChart(opts = {}) {
   ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange);
 
   // ===== 扫描识别头（实时扫描进度标记，带平滑动画）=====
+  // 扫描期间两条曲线共用同一个头，位置取已绘制曲线的最右端，
+  // 视觉上就是「两条线在同一位置同步向右推进」。
+  // 扫描头位置 = 已绘制曲线的最右端（两条线共用同一个头，视觉上始终贴着笔尖）
+  const liveHead = _ssLiveOpts ? liveTipTime : null;
   if (typeof opts.scanHeadTime === 'number' && opts.scanHeadTime !== null) {
     const targetX = padding.left + ((opts.scanHeadTime - xRange.min) / (xRange.max - xRange.min)) * chartW;
     _ssAnimHeadTargetX = targetX;
@@ -5199,6 +5662,17 @@ function ssDrawChart(opts = {}) {
       _ssAnimHeadLastT = performance.now();
       _ssAnimHeadRaf = requestAnimationFrame(ssAnimateScanHead);
     }
+  }
+  if (liveHead !== null) {
+    const targetX = padding.left + ((liveHead - xRange.min) / (xRange.max - xRange.min)) * chartW;
+    _ssAnimHeadTargetX = targetX;
+    if (_ssAnimHeadCurrentX === null) _ssAnimHeadCurrentX = targetX;
+    if (_ssAnimHeadRaf === null) {
+      _ssAnimHeadLastT = performance.now();
+      _ssAnimHeadRaf = requestAnimationFrame(ssAnimateScanHead);
+    }
+  }
+  if (_ssAnimHeadCurrentX !== null) {
     const headX = _ssAnimHeadCurrentX;
     if (headX >= padding.left && headX <= padding.left + chartW) {
       ctx.save();
@@ -5206,8 +5680,8 @@ function ssDrawChart(opts = {}) {
       ctx.rect(padding.left, padding.top, chartW, chartH);
       ctx.clip();
 
-      const headColor = '#00f0ff';
-      const headColor2 = '#00c8e0';
+      const headColor = '#818cf8';
+      const headColor2 = '#6366f1';
 
       // 发光竖线
       ctx.shadowColor = headColor;
@@ -5258,7 +5732,7 @@ function ssDrawChart(opts = {}) {
       // 顶部小圆点
       ctx.beginPath();
       ctx.arc(headX, padding.top + 20, 2, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(0,240,255,0.5)';
+      ctx.fillStyle = 'rgba(129,140,248,0.55)';
       ctx.fill();
 
       ctx.restore();
@@ -5280,14 +5754,16 @@ function ssDrawChart(opts = {}) {
 // ===== SpeedScope 绘制网格 =====
 function ssDrawGrid(ctx, chartW, chartH, padding, xRange, yRange) {
   const theme = ssChartColors();
+  const small = chartW < 420;          // 窄屏：减少网格密度、缩小字号
   ctx.strokeStyle = theme.gridLine;
   ctx.lineWidth = 1;
+  ctx.setLineDash([3, 4]);             // 虚线网格更轻，不抢曲线
 
   // X轴网格线（时间）
-  const xStep = ssCalcGridStep(xRange.max - xRange.min, 8);
+  const xStep = ssCalcGridStep(xRange.max - xRange.min, small ? 5 : 8);
   const xStart = Math.ceil(xRange.min / xStep) * xStep;
   ctx.fillStyle = theme.axisLabel;
-  ctx.font = '11px system-ui, sans-serif';
+  ctx.font = `${small ? 10 : 11}px system-ui, sans-serif`;
   ctx.textAlign = 'center';
 
   for (let t = xStart; t <= xRange.max; t += xStep) {
@@ -5300,7 +5776,7 @@ function ssDrawGrid(ctx, chartW, chartH, padding, xRange, yRange) {
   }
 
   // Y轴网格线（速度）
-  const yStep = ssCalcGridStep(yRange.max - yRange.min, 6);
+  const yStep = ssCalcGridStep(yRange.max - yRange.min, small ? 4 : 6);
   const yStart = Math.ceil(yRange.min / yStep) * yStep;
   ctx.textAlign = 'right';
 
@@ -5321,6 +5797,7 @@ function ssDrawGrid(ctx, chartW, chartH, padding, xRange, yRange) {
   ctx.lineTo(padding.left, padding.top + chartH);
   ctx.lineTo(padding.left + chartW, padding.top + chartH);
   ctx.stroke();
+  ctx.setLineDash([]);                 // 复位虚线，后续绘制（曲线/扫描头）保持实线
 }
 
 // ===== SpeedScope 计算网格步长 =====
@@ -5348,7 +5825,79 @@ function ssHexToRgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-// ===== SpeedScope 绘制曲线（Catmull-Rom 平滑 + 裁剪 + 发光 + 数据点） =====
+// ===== 单调三次插值（Fritsch–Carlson）=====
+// 把「点与点之间用直线连」改成顺滑曲线，同时保证：
+//   ① 曲线严格穿过每一个实测点（不修改任何数据）；
+//   ② 段内不产生新的极值（不会凭空冒出波峰/波谷）。
+// 返回每段水平跨度 dx 与各点切线斜率 t（单位 dy/dx）。
+function ssMonotoneTangents(pts) {
+  const n = pts.length;
+  const dx = new Array(Math.max(0, n - 1));
+  const m = new Array(Math.max(0, n - 1));
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(1e-6, pts[i + 1].x - pts[i].x);
+    m[i] = (pts[i + 1].y - pts[i].y) / dx[i];
+  }
+  const t = new Array(n);
+  if (n === 0) return { dx, t };
+  if (n === 1) { t[0] = 0; return { dx, t }; }
+  t[0] = m[0];
+  t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) {
+      t[i] = 0; // 极值点切线取水平，避免过冲
+    } else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      t[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+    }
+  }
+  // 限幅（Fritsch–Carlson）：切线不超过相邻割线斜率的 3 倍
+  for (let i = 0; i < n - 1; i++) {
+    if (m[i] === 0) { t[i] = 0; t[i + 1] = 0; continue; }
+    const a = t[i] / m[i];
+    const b = t[i + 1] / m[i];
+    const s = a * a + b * b;
+    if (s > 9) {
+      const tau = 3 / Math.sqrt(s);
+      t[i] = tau * a * m[i];
+      t[i + 1] = tau * b * m[i];
+    }
+  }
+  return { dx, t };
+}
+
+/** 在当前 canvas 路径上追加单调三次贝塞尔段（调用前需 moveTo 到首点） */
+function ssMonotoneCubicTo(ctx, pts) {
+  const n = pts.length;
+  if (n < 2) return;
+  const { dx, t } = ssMonotoneTangents(pts);
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i];
+    ctx.bezierCurveTo(
+      pts[i].x + h / 3, pts[i].y + (t[i] * h) / 3,
+      pts[i + 1].x - h / 3, pts[i + 1].y - (t[i + 1] * h) / 3,
+      pts[i + 1].x, pts[i + 1].y
+    );
+  }
+}
+
+/** 生成单调三次插值的 SVG path（与画布同源，导出的图表不再呈锯齿） */
+function ssMonotoneSvgPath(pts) {
+  if (!pts.length) return '';
+  let d = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+  if (pts.length < 2) return d;
+  const { dx, t } = ssMonotoneTangents(pts);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const h = dx[i];
+    d += ` C${(pts[i].x + h / 3).toFixed(1)},${(pts[i].y + (t[i] * h) / 3).toFixed(1)}` +
+         ` ${(pts[i + 1].x - h / 3).toFixed(1)},${(pts[i + 1].y - (t[i + 1] * h) / 3).toFixed(1)}` +
+         ` ${pts[i + 1].x.toFixed(1)},${pts[i + 1].y.toFixed(1)}`;
+  }
+  return d;
+}
+
+// ===== SpeedScope 绘制曲线（单调三次平滑 + 裁剪 + 发光） =====
 // alpha: 全局透明度（用于新增段淡入动画）
 function ssDrawCurve(ctx, data, color, chartW, chartH, padding, xRange, yRange, alpha = 1) {
   if (data.length < 1) return;
@@ -5386,7 +5935,8 @@ function ssDrawCurve(ctx, data, color, chartW, chartH, padding, xRange, yRange, 
     grad.addColorStop(1, ssHexToRgba(color, 0));
     ctx.beginPath();
     ctx.moveTo(pts[0].x, padding.top + chartH);
-    for (const p of pts) ctx.lineTo(p.x, p.y);
+    ctx.lineTo(pts[0].x, pts[0].y);
+    ssMonotoneCubicTo(ctx, pts);
     ctx.lineTo(pts[pts.length - 1].x, padding.top + chartH);
     ctx.closePath();
     ctx.fillStyle = grad;
@@ -5416,13 +5966,11 @@ function ssDrawCurve(ctx, data, color, chartW, chartH, padding, xRange, yRange, 
     ctx.lineTo(p1.x, p1.y);
     ctx.stroke();
   } else {
-    // 直线连接数据点
+    // 单调三次插值：顺滑曲线，严格穿过每个实测点且不制造假峰谷
     const pts = sorted.map(toPixel);
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length; i++) {
-      ctx.lineTo(pts[i].x, pts[i].y);
-    }
+    ssMonotoneCubicTo(ctx, pts);
     ctx.stroke();
   }
 
@@ -5529,9 +6077,9 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
 
       // 收集各视频在该时刻的速度
       const lines = [];
-      const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+      const colors = SS_SERIES_COLORS;
       ssState.videos.forEach((v, i) => {
-        const data = ssState.speedData[v.id];
+        const data = ssSeriesFor(v.id);
         if (!data || data.length === 0) return;
         const c = colors[i % colors.length];
         const valid = data.filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
@@ -5646,7 +6194,7 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
       if (ssSyncEngine) ssSyncEngine.pause();
       ssState.segmentPlaying = false;
       const btn = document.getElementById('ssPlayBtn');
-      if (btn) { btn.textContent = '▶ 播放'; btn.classList.remove('active-play'); }
+      if (btn) { setBtnLabel(btn, 'play', '播放'); btn.classList.remove('active-play'); }
     }
   });
 
@@ -5701,7 +6249,7 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
         crosshair.style.transform = `translateX(${touchX}px)`;
 
         const lines = [];
-        const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+        const colors = SS_SERIES_COLORS;
         ssState.videos.forEach((v, i) => {
           const data = ssState.speedData[v.id];
           if (!data || data.length === 0) return;
@@ -5785,7 +6333,7 @@ lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="w
               if (ssSyncEngine) ssSyncEngine.pause();
               ssState.segmentPlaying = false;
               const btn = document.getElementById('ssPlayBtn');
-              if (btn) { btn.textContent = '▶ 播放'; btn.classList.remove('active-play'); }
+              if (btn) { setBtnLabel(btn, 'play', '播放'); btn.classList.remove('active-play'); }
             }
           }
         }
@@ -5828,7 +6376,7 @@ function ssRenderStats() {
   const container = document.getElementById('ss-statsPanel');
   if (!container) return;
 
-  const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+  const colors = SS_SERIES_COLORS;
   const unit = ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H';
 
   container.innerHTML = ssState.videos.map((v, i) => {
@@ -5862,19 +6410,21 @@ async function ssGenerateSpeedCurve() {
 
   const genBtn = document.getElementById('ssGenSpeedCurveBtn');
   if (genBtn) { genBtn.classList.add('hidden'); genBtn.style.display = 'none'; }
+  // 隐藏整个「扫描设置」框（单位 + 采样率），识别期间不再需要它
+  const scanSettingsBox = document.getElementById('ssScanSettings');
+  if (scanSettingsBox) { scanSettingsBox.classList.add('hidden'); scanSettingsBox.style.display = 'none'; }
   // 隐藏单位选择器 + 采样率滑块
   const unitInline = document.querySelector('.ss-unit-inline');
   if (unitInline) { unitInline.classList.add('hidden'); unitInline.style.display = 'none'; }
   const sampleInline = document.querySelector('.ss-sample-inline');
   if (sampleInline) { sampleInline.classList.add('hidden'); sampleInline.style.display = 'none'; }
 
-  // 单调递增的进度更新器（只前进不后退）
+  // 单调递增的进度更新器（只前进不后退，宽度平滑插值）
   let curveCur = 0;
   const curveSet = (pct, label) => {
     if (pct >= curveCur) {
       curveCur = pct;
-      fillEl.style.width = pct + '%';
-      fillEl.setAttribute('aria-valuenow', pct);
+      ssProgressTo(fillEl, pct);
     }
     if (label) labelEl.textContent = label;
   };
@@ -5883,8 +6433,7 @@ async function ssGenerateSpeedCurve() {
   progressEl.classList.remove('hidden');
   progressEl.style.display = '';
   curveCur = 0;
-  fillEl.style.width = '0%';
-  fillEl.setAttribute('aria-valuenow', 0);
+  ssProgressTo(fillEl, 0, { reset: true });
   labelEl.textContent = '正在逐帧识别速度...';
 
   // 立即显示图表区域（扫描过程中实时更新曲线）
@@ -5900,8 +6449,6 @@ async function ssGenerateSpeedCurve() {
 
     // 扫描成功：立即显示导出区域（不依赖图表绘制是否成功）
     if (genBtn) genBtn.classList.add('hidden');
-    const exportBtns = document.getElementById('ssExportBtns');
-    if (exportBtns) { exportBtns.classList.remove('hidden'); exportBtns.style.display = ''; }
     const exportSection = document.getElementById('ssExportVideoSection');
     if (exportSection) { exportSection.classList.remove('hidden'); exportSection.style.display = ''; }
     ssRefreshExportUI();
@@ -5920,16 +6467,16 @@ async function ssGenerateSpeedCurve() {
   } catch (e) {
     console.error('[SpeedScope] 生成速度曲线失败:', e);
     labelEl.textContent = '生成失败: ' + e.message;
-    fillEl.style.width = '0%';
-    fillEl.setAttribute('aria-valuenow', 0);
+    ssProgressTo(fillEl, 0, { reset: true });
     // 失败时隐藏图表和导出，只保留错误文字
     if (chartContainer) { chartContainer.classList.add('hidden'); chartContainer.style.display = 'none'; }
-    const exportBtnsErr = document.getElementById('ssExportBtns');
-    if (exportBtnsErr) { exportBtnsErr.classList.add('hidden'); exportBtnsErr.style.display = 'none'; }
     const exportSectionErr = document.getElementById('ssExportVideoSection');
     if (exportSectionErr) { exportSectionErr.classList.add('hidden'); exportSectionErr.style.display = 'none'; }
-    // 失败时恢复按钮
-    if (genBtn) genBtn.disabled = false;
+    // 失败时恢复「生成速度曲线」按钮和扫描设置，方便调整后重试
+    if (genBtn) { genBtn.disabled = false; genBtn.classList.remove('hidden'); genBtn.style.display = ''; }
+    if (scanSettingsBox) { scanSettingsBox.classList.remove('hidden'); scanSettingsBox.style.display = ''; }
+    if (unitInline) { unitInline.classList.remove('hidden'); unitInline.style.display = ''; }
+    if (sampleInline) { sampleInline.classList.remove('hidden'); sampleInline.style.display = ''; }
     ssSetExportButtonsEnabled(false);
   }
 }
@@ -6200,7 +6747,7 @@ function ssOcrCorrectReset(videoId, idx) {
 // ===== SpeedScope 导出CSV =====
 function ssExportCSV() {
   const unit = ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H';
-  let csv = 'Video,Time(s),Speed(' + unit + '),Distance(%)\n';
+  let csv = 'Video,Time(s),Speed(' + unit + '),RealSpeed(' + unit + '),Distance(%)\n';
 
   ssState.videos.forEach(v => {
     const data = ssState.speedData[v.id];
@@ -6208,7 +6755,7 @@ function ssExportCSV() {
     data.forEach(d => {
       // 跳过 OCR 未识别的行（speed 为 null）
       if (d.speed == null || !isFinite(d.speed)) return;
-      csv += `"${v.name}",${d.time.toFixed(3)},${d.speed.toFixed(1)},${d.distance.toFixed(1)}\n`;
+      csv += `"${v.name}",${d.time.toFixed(3)},${d.speed.toFixed(1)},${ssDashToReal(d.speed).toFixed(1)},${d.distance.toFixed(1)}\n`;
     });
   });
 
@@ -6238,7 +6785,7 @@ function ssExportChart() {
   if (!canvas) return;
   const w = canvas.width, h = canvas.height;
   // 从 canvas 提取每条曲线的路径数据，重新渲染为 SVG
-  const colors = ['#ff6b35', '#4a9eff', '#2eaa6f', '#e74c3c'];
+  const colors = SS_SERIES_COLORS;
   const unit = ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H';
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`;
   svg += `<rect width="${w}" height="${h}" fill="#0a0a0a"/>`;
@@ -6246,7 +6793,7 @@ function ssExportChart() {
   // 重新计算坐标
   const allData = [];
   ssState.videos.forEach(v => {
-    const data = (ssState.speedData[v.id] || []).filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
+    const data = (ssSeriesFor(v.id) || []).filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
     if (data.length > 0) allData.push({ video: v, data: [...data].sort((a, b) => a.time - b.time) });
   });
   if (allData.length === 0) { showAlert('提示', '无可导出的数据'); return; }
@@ -6257,7 +6804,7 @@ function ssExportChart() {
     if (p.speed < yMin) yMin = p.speed;
     if (p.speed > yMax) yMax = p.speed;
   }));
-  yMin = 0; yMax = Math.ceil(yMax * 1.05);
+  yMin = 0; yMax = ssSpeedAxisMax();   // 与页面图表一致：虚速/真实速度都固定 0–600（mph 375）
   const padL = 60, padR = 20, padT = 30, padB = 40;
   const cw = w - padL - padR, ch = h - padT - padB;
   const toX = t => padL + ((t - xMin) / Math.max(1, xMax - xMin)) * cw;
@@ -6280,15 +6827,14 @@ function ssExportChart() {
     svg += `<line class="grid" x1="${xp}" y1="${padT}" x2="${xp}" y2="${padT + ch}"/>`;
     svg += `<text class="label" x="${xp}" y="${padT + ch + 14}" text-anchor="middle">${t.toFixed(xStep < 1 ? 1 : 0)}s</text>`;
   }
-  svg += `<text class="title" x="${w / 2}" y="18" text-anchor="middle">SPEED (${unit})</text>`;
+  svg += `<text class="title" x="${w / 2}" y="18" text-anchor="middle">${ssState.speedMode === 'real' ? 'REAL SPEED' : 'SPEED'} (${unit})</text>`;
   // 图例：按名称长度动态计算间距，防止重叠
   let legendX = padL;
   allData.forEach((d, i) => {
     const c = colors[i % colors.length];
-    let path = '';
-    d.data.forEach((p, j) => {
-      path += (j === 0 ? 'M' : 'L') + toX(p.time).toFixed(1) + ',' + toY(p.speed).toFixed(1) + ' ';
-    });
+    // 与画布渲染同源：单调三次插值，导出的图表不再呈锯齿
+    const pts = [...d.data].sort((a, b) => a.time - b.time).map(p => ({ x: toX(p.time), y: toY(p.speed) }));
+    const path = ssMonotoneSvgPath(pts);
     svg += `<path d="${path}" stroke="${c}" stroke-width="2" fill="none"/>`;
     // 图例：色块 + 文字，按实际名称宽度排列
     const name = d.video.name || ('视频' + (i + 1));
@@ -6316,8 +6862,7 @@ function ssSetExportButtonsEnabled(enabled) {
   });
 }
 
-// ===== SpeedScope 导出视频（ffmpeg.wasm 编码范围内片段）=====
-const SS_FFMPEG_LOCAL = './ffmpeg';
+// ===== SpeedScope 导出视频（原生优先，网页端走 WebCodecs）=====
 
 // 初始化导出滑块事件（页面加载后调用）
 function ssInitExportSliders() {
@@ -6367,6 +6912,16 @@ function ssInitExportSliders() {
     };
     bitrateBtns.addEventListener('click', bitrateBtns._handler);
   }
+
+  // 预设 / 高级折叠 / 预估（只初始化一次，扫描完成后用真实时长刷新）
+  if (!window.__ssExportCtl) {
+    window.__ssExportCtl = initExportControls({
+      resId: 'ssExportRes', fpsId: 'ssExportFps',
+      resValId: 'ssExportResVal', fpsValId: 'ssExportFpsVal',
+      bitrateId: 'ssBitrateBtns', presetsId: 'ssExportPresets', estimateId: 'ssExportEstimate',
+      durationSec: 0,
+    });
+  }
 }
 
 // ===== 片段对比：导出 UI 与多视频合成导出 =====
@@ -6383,6 +6938,13 @@ function ssRefreshExportUI() {
   });
   const grid = document.getElementById('ssExportLayoutGrid');
   const list = document.getElementById('ssExportOrderList');
+
+  // 用真实片段时长刷新导出预估
+  if (window.__ssExportCtl) {
+    const durs = scanned.map(v => ssState.scanResults[v.id].endTime - ssState.scanResults[v.id].startTime);
+    window.__ssExportCtl.refresh(durs.length ? Math.max(...durs) : 0);
+  }
+
   if (!grid || !list) return;
 
   if (scanned.length < 2) {
@@ -6469,19 +7031,34 @@ function exportDoneCard(res, opts) {
     `<button class="btn btn-secondary" onclick="${a.onclick}">${a.label}</button>`).join('');
   const note = opts.note
     ? `<div class="export-done-meta"><span>${opts.note}</span></div>` : '';
-  // 编码路径徽章（不破坏布局，原 meta 行末尾加一个小 pill）
+  // 编码路径徽章：显示具体编码器（QSV/NVENC/AMF/MediaCodec/libx264），title 保留完整引擎串便于排障
   const engine = opts.engine || (res && res.engine) || '';
   const isHw = engine.includes('MediaCodec') || /qsv|nvenc|amf|硬编/.test(engine);
+  const engineShort = (() => {
+    if (!engine) return '';
+    if (/qsv/i.test(engine)) return `${icon('bolt')} QSV`;
+    if (/nvenc/i.test(engine)) return `${icon('bolt')} NVENC`;
+    if (/amf/i.test(engine)) return `${icon('bolt')} AMF`;
+    if (/MediaCodec/i.test(engine)) return `${icon('bolt')} MediaCodec`;
+    if (/libx264|软编/i.test(engine)) return `${icon('cpu')} libx264`;
+    return isHw ? `${icon('bolt')} 硬编` : `${icon('cpu')} 软编`;
+  })();
   const engineBadge = engine
-    ? `<span class="export-engine-badge" data-engine="${isHw ? 'hw' : 'sw'}" title="${engine}">${isHw ? '⚡ 硬解硬编' : '🔧 软编'}</span>`
+    ? `<span class="export-engine-badge" data-engine="${isHw ? 'hw' : 'sw'}" title="${engine}">${engineShort}</span>`
+    : '';
+  // 成片亮度自检：原生端回传 avgLuma，过低说明硬解很可能输出了黑帧（GL 管线的已知风险）
+  const luma = (res && typeof res.avgLuma === 'number' && isFinite(res.avgLuma)) ? res.avgLuma : null;
+  const lumaWarn = (luma !== null && luma < EXPORT_LUMA_WARN_THRESHOLD)
+    ? `<div class="export-done-meta"><span>${icon('alert')} 成片平均亮度仅 ${Math.round(luma)}/255，画面可能异常（硬解出黑帧），建议重试或降低分辨率后导出</span></div>`
     : '';
   return `
-    <div class="export-done-title">✅ 导出完成</div>
+    <div class="export-done-title">${icon('check')} 导出完成</div>
     <div class="export-done-meta">
       <span>${size} MB</span><span>耗时 ${elapsed}s</span><span>${res.width}×${res.height}</span>${engineBadge}
     </div>
-    <div class="export-done-path">📁 ${res.path}</div>
+    <div class="export-done-path">${icon('folder')} ${res.path}</div>
     ${note}
+    ${lumaWarn}
     ${actions ? `<div class="export-done-actions">${actions}</div>` : ''}
   `;
 }
@@ -6497,7 +7074,7 @@ function ssMarkExportDirty() {
     hint.className = 'export-dirty-hint';
     p.appendChild(hint);
   }
-  hint.textContent = '⚙️ 参数已修改，点击「重新导出」生成新文件';
+  hint.innerHTML = icon('settings') + ' 参数已修改，点击「重新导出」生成新文件';
 }
 
 async function ssRevealExportFile() {
@@ -6627,7 +7204,7 @@ async function ssExportVideo() {
 
   ssState.exporting = true;
   exportBtn.disabled = true;
-  exportBtn.textContent = '⏳ 导出中...';
+  setBtnLabel(exportBtn, 'loader', '导出中...');
   progressEl.classList.remove('hidden');
   // CSS 里 .export-progress 默认 display:none，必须内联覆盖，否则整个进度区域不可见
   progressEl.style.display = 'block';
@@ -6683,8 +7260,18 @@ async function ssExportVideo() {
 
       progressEl.innerHTML = '准备原生导出（硬件编码优先）...';
       let unlisten = null;
+      // 看门狗：与同帧对比一致——30 秒收不到进度事件则终止 ffmpeg（防止无声卡死）
+      let wdTimer = null;
+      const kickWd = () => {
+        clearTimeout(wdTimer);
+        wdTimer = setTimeout(() => {
+          try { window.__TAURI__.core.invoke('cancel_export'); } catch (_) {}
+        }, NATIVE_TASK_TIMEOUT_MS);
+      };
       try {
+        kickWd();
         unlisten = await window.__TAURI__.event.listen('export-progress', ev => {
+          kickWd();
           const p = ev.payload || {};
           if (p.stage === 'encode') {
             progressEl.textContent = `编码中 ${Math.round(p.pct || 0)}%（${p.frames}/${p.total} 帧）`;
@@ -6705,13 +7292,22 @@ async function ssExportVideo() {
         _ssLastExportPath = res.path;
         progressEl.dataset.state = 'done';
         progressEl.innerHTML = exportDoneCard(res, {
-          actions: [{ label: '📂 打开所在文件夹', onclick: 'ssRevealExportFile()' }]
+          actions: [{ label: icon('folder-open') + '<span>打开所在文件夹</span>', onclick: 'ssRevealExportFile()' }]
         });
         return;
       } catch (err) {
-        console.warn('[native] 原生导出失败，回退 wasm:', err);
-        progressEl.textContent = '原生导出不可用，改用兼容模式...';
+        // 看门狗取消：原生进程已挂死，不再尝试其他路径
+        if (String((err && err.message) || err).includes('已取消')) {
+          progressEl.dataset.state = 'error';
+          progressEl.textContent = '导出已取消（30 秒无响应，已终止原生进程）';
+          return;
+        }
+        console.warn('[native] 原生导出失败:', err);
+        progressEl.dataset.state = 'error';
+        progressEl.textContent = `原生导出失败：${(err && err.message) || err}。未自动回落兼容模式（兼容模式会慢数十倍且无法取消），可尝试降低分辨率/帧率后重试。`;
+        return;
       } finally {
+        clearTimeout(wdTimer);
         if (unlisten) unlisten();
       }
     }
@@ -6726,7 +7322,7 @@ async function ssExportVideo() {
           const armWatchdog = () => setTimeout(() => {
             try { window.NativeBridge.cancelExport && window.NativeBridge.cancelExport(); } catch (_) {}
             reject(new Error('原生导出无响应（30秒无回调，已取消）'));
-          }, 30000);
+          }, NATIVE_TASK_TIMEOUT_MS);
           let watchdog = armWatchdog();
           const kick = () => { clearTimeout(watchdog); watchdog = armWatchdog(); };
           window.__onNativeExportOnce = (payload) => {
@@ -6757,189 +7353,84 @@ async function ssExportVideo() {
         progressEl.dataset.state = 'done';
         const inGallery = /Movies\/ChronoSync\//.test(res.path);
         progressEl.innerHTML = exportDoneCard(res, inGallery
-          ? { note: '🖼️ 已保存到相册：Movies/ChronoSync/' + (res.path.split('/').pop() || ''),
+          ? { note: icon('image') + ' 已保存到相册：Movies/ChronoSync/' + (res.path.split('/').pop() || ''),
               engine: res.engine,
-              actions: [{ label: '▶️ 打开视频', onclick: 'ssOpenExportVideo()' }] }
+              actions: [{ label: icon('play') + '<span>打开视频</span>', onclick: 'ssOpenExportVideo()' }] }
           : {
-              note: '📁 已保存到应用目录（相册未收录），可导出到系统下载',
+              note: icon('folder') + ' 已保存到应用目录（相册未收录），可导出到系统下载',
               engine: res.engine,
-              actions: [{ label: '⬇️ 保存到系统下载', onclick: 'ssPublishExportToDownloads()' }]
+              actions: [{ label: icon('download') + '<span>保存到系统下载</span>', onclick: 'ssPublishExportToDownloads()' }]
             });
         return;
       } catch (err) {
-        console.warn('[native-android] 导出失败，回退 wasm:', err);
-        progressEl.textContent = '原生导出不可用，改用兼容模式...';
+        console.warn('[native-android] 导出失败:', err);
+        progressEl.dataset.state = 'error';
+        progressEl.textContent = `原生导出失败：${(err && err.message) || err}。未自动回落兼容模式（兼容模式会慢数十倍且无法取消），可尝试降低分辨率/帧率后重试。`;
+        return;
       }
     }
 
-    // ===== wasm 合成路径（浏览器 / 无原生路径时）=====
-    progressEl.textContent = '加载视频...';
-    const exportVideos = await Promise.all(orderedVideos.map(async (v) => {
-      const vid = document.createElement('video');
-      vid.src = v.url; vid.muted = true; vid.preload = 'auto';
-      await new Promise((resolve, reject) => {
-        vid.addEventListener('loadeddata', resolve);
-        vid.addEventListener('error', () => reject(new Error(`视频加载失败: ${v.name}`)));
-        vid.load();
-      });
-      return vid;
-    }));
+    // ===== WebCodecs 合成路径（浏览器 / 无原生路径时）=====
+    if (!window.WebCodecsExport || !window.WebCodecsExport.isSupported()) {
+      throw new Error('当前浏览器不支持 WebCodecs（需要 Chrome/Edge 94+ 或同等内核）');
+    }
+    progressEl.textContent = 'WebCodecs 导出中（硬件解码+编码）...';
 
-    // 单元格尺寸基于第一个视频源分辨率
-    const rawW = exportVideos[0].videoWidth;
-    const rawH = exportVideos[0].videoHeight;
+    // 单元格尺寸基于第一个视频源分辨率（用 <video> 读一次元数据）
+    const metaVid = document.createElement('video');
+    metaVid.src = orderedVideos[0].url; metaVid.muted = true; metaVid.preload = 'metadata';
+    await new Promise((resolve, reject) => {
+      metaVid.addEventListener('loadedmetadata', resolve);
+      metaVid.addEventListener('error', () => reject(new Error('视频加载失败: ' + orderedVideos[0].name)));
+      metaVid.load();
+    });
+    const rawW = metaVid.videoWidth;
+    const rawH = metaVid.videoHeight;
+    metaVid.src = ''; metaVid.load();
     if (!rawW || !rawH) throw new Error('无法读取视频尺寸');
     const scale = Math.min(targetRes / rawH, 1.0);
     const vw = Math.round(rawW * scale);
     const vh = Math.round(rawH * scale);
 
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (layout === 'horizontal') {
-      canvas.width = vw * videoCount; canvas.height = vh;
-    } else if ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3) {
-      canvas.width = vw * 2; canvas.height = vh * 2;
-    } else if (layout === 'grid-4' && videoCount === 4) {
-      canvas.width = vw * 2; canvas.height = vh * 2;
-    } else {
-      canvas.width = vw; canvas.height = vh * videoCount;
+    const cw = (layout === 'horizontal') ? vw * videoCount
+      : (layout === 'grid-4' || ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3)) ? vw * 2
+      : vw;
+    const ch = (layout === 'horizontal') ? vh
+      : (layout === 'grid-4' || ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3)) ? vh * 2
+      : vh * videoCount;
+    if (cw * ch > 8_000_000) {
+      throw new Error(`画布太大 (${cw}×${ch} = ${(cw * ch / 1000000).toFixed(1)}MP)，请降低分辨率`);
     }
+    progressEl.textContent = `准备编码器...（画面 ${cw}×${ch} @ ${targetFps}fps）`;
 
-    const totalPixels = canvas.width * canvas.height;
-    if (totalPixels > 8_000_000) {
-      throw new Error(`画布太大 (${canvas.width}×${canvas.height} = ${(totalPixels / 1000000).toFixed(1)}MP)，请降低分辨率`);
-    }
-
-    progressEl.textContent = `准备编码器...（画面 ${canvas.width}×${canvas.height} @ ${targetFps}fps）`;
-
-    const { FFmpeg } = FFmpegWASM;
-    const ffmpeg = new FFmpeg();
-    let lastEncPct = -1;
-    ffmpeg.on('log', ({ message }) => {
-      const m = message.match(/frame=\s*(\d+)/);
-      if (m) {
-        const done = parseInt(m[1]);
-        const pct = Math.min(99, Math.round(done / Math.max(1, totalFrames) * 100));
-        if (pct !== lastEncPct) {
-          lastEncPct = pct;
-          progressEl.textContent = `编码中 ${pct}%（${done}/${totalFrames} 帧）`;
-        }
-      }
-    });
-
-    await ffmpeg.load({
-      coreURL: await toBlobURL(`${SS_FFMPEG_LOCAL}/ffmpeg-core.js`, 'text/javascript'),
-      wasmURL: await toBlobURL(`${SS_FFMPEG_LOCAL}/ffmpeg-core.wasm`, 'application/wasm')
-    });
-
-    // 各视频 seek 到自己的起点
-    await Promise.all(exportVideos.map((vid, i) => new Promise(resolve => {
-      let done = false;
-      const finish = () => { if (!done) { done = true; resolve(); } };
-      vid.addEventListener('seeked', finish, { once: true });
-      vid.currentTime = Math.max(0.01, segs[i].startTime);
-      setTimeout(finish, 2500);
-    })));
+    const inputs = orderedVideos.map((v, i) => ({
+      file: v.file || null, url: v.url, name: v.name,
+      start: segs[i].startTime, end: segs[i].endTime,
+    }));
 
     const renderStart = performance.now();
-    const frameInterval = 1 / targetFps;
-    const totalFrames = Math.ceil(maxDur * targetFps);
-
-    function drawFrame() {
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      if (layout === 'horizontal' && videoCount >= 2) {
-        exportVideos.forEach((vid, i) => ctx.drawImage(vid, i * vw, 0, vw, vh));
-      } else if (layout === 'top1-bottom2' && videoCount === 3) {
-        ctx.drawImage(exportVideos[0], vw * 0.5, 0, vw, vh);
-        ctx.drawImage(exportVideos[1], 0, vh, vw, vh);
-        ctx.drawImage(exportVideos[2], vw, vh, vw, vh);
-      } else if (layout === 'top2-bottom1' && videoCount === 3) {
-        ctx.drawImage(exportVideos[0], 0, 0, vw, vh);
-        ctx.drawImage(exportVideos[1], vw, 0, vw, vh);
-        ctx.drawImage(exportVideos[2], vw * 0.5, vh, vw, vh);
-      } else if (layout === 'grid-4' && videoCount === 4) {
-        exportVideos.forEach((vid, i) => ctx.drawImage(vid, (i % 2) * vw, Math.floor(i / 2) * vh, vw, vh));
-      } else {
-        exportVideos.forEach((vid, i) => ctx.drawImage(vid, 0, i * vh, vw, vh));
-      }
-    }
-
-    function seekAll(fi) {
-      const t = fi * frameInterval;
-      return Promise.all(exportVideos.map((vid, i) => {
-        const s = segs[i];
-        const target = Math.min(s.startTime + t, s.endTime - 0.001);
-        if (Math.abs(vid.currentTime - target) < frameInterval * 0.5) return Promise.resolve();
-        return new Promise(resolve => {
-          let done = false;
-          const finish = () => { if (!done) { done = true; resolve(); } };
-          vid.addEventListener('seeked', finish, { once: true });
-          vid.currentTime = target;
-          setTimeout(finish, 2500);
-        });
-      }));
-    }
-
-    // 抽帧：批量提取 JPEG
-    progressEl.textContent = `抽帧中 0%（0/${totalFrames} 帧）`;
-    const BATCH = 32;
-    const frameFiles = [];
-
-    for (let batch = 0; batch < totalFrames; batch += BATCH) {
-      if (!ssState.exporting) break;
-      const end = Math.min(batch + BATCH, totalFrames);
-
-      for (let fi = batch; fi < end; fi++) {
-        if (!ssState.exporting) break;
-        await seekAll(fi);
-        drawFrame();
-        const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.92));
-        const buf = new Uint8Array(await blob.arrayBuffer());
-        const fname = `frame${String(fi).padStart(5, '0')}.jpg`;
-        await ffmpeg.writeFile(fname, buf);
-        frameFiles.push(fname);
-      }
-
-      const elapsed = (performance.now() - renderStart) / 1000;
-      const speed = end / Math.max(0.1, elapsed);
-      const remaining = (totalFrames - end) / Math.max(0.1, speed);
-      const pct = Math.round((end / totalFrames) * 100);
-      progressEl.textContent = `抽帧中 ${pct}%（${end}/${totalFrames} 帧）· 剩余约 ${Math.ceil(remaining)} 秒`;
-
-      if (end % (BATCH * 4) === 0) await new Promise(r => setTimeout(r, 0));
-    }
-
-    if (frameFiles.length === 0) throw new Error('未提取到帧');
-
-    progressEl.textContent = `编码中 0%（共 ${frameFiles.length} 帧）...`;
-    const kbps = Math.round(bitrate / 1000);
-    const isSafari = /Safari/.test(navigator.userAgent) && !/Chrome/.test(navigator.userAgent);
-    const isFirefox = /Firefox/.test(navigator.userAgent);
-    let codecArgs;
-    if (isSafari) {
-      codecArgs = ['-c:v', 'hevc_videotoolbox', '-b:v', `${kbps}k`, '-tag:v', 'hvc1'];
-    } else if (isFirefox) {
-      codecArgs = ['-c:v', 'av1', '-crf', '30'];
-    } else {
-      codecArgs = ['-c:v', 'libx264', '-preset', 'fast', '-crf', '18'];
-    }
-
-    await ffmpeg.exec([
-      '-framerate', String(targetFps),
-      '-i', 'frame%05d.jpg',
-      ...codecArgs,
-      '-b:v', `${kbps}k`, '-maxrate', `${kbps * 2}k`, '-bufsize', `${kbps * 4}k`,
-      '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart',
-      'output.mp4'
-    ]);
+    const blob = await window.WebCodecsExport.exportComposite(inputs, {
+      width: vw, height: vh, fps: targetFps, bitrate,
+      layout, videoCount,
+      durationSec: maxDur,
+      onProgress: (stage, frac, info) => {
+        const pct = Math.min(100, Math.round(frac * 100));
+        if (stage === 'encode') {
+          const done = info && info.frame || 0, total = info && info.total || 0;
+          const elapsed = (performance.now() - renderStart) / 1000;
+          const speed = done / Math.max(0.1, elapsed);
+          progressEl.textContent = `编码中 ${pct}%（${done}/${total} 帧）· ~${speed.toFixed(1)}帧/s`;
+        } else if (stage === 'demux') {
+          progressEl.textContent = `解析视频 ${pct}%...`;
+        } else if (stage === 'mux') {
+          progressEl.textContent = '封装 MP4...';
+        }
+      },
+      shouldCancel: () => !ssState.exporting,
+    });
 
     progressEl.textContent = '保存文件...';
-    const outputData = await ffmpeg.readFile('output.mp4');
-    const mp4Blob = new Blob([outputData.buffer], { type: 'video/mp4' });
-
-    const url = URL.createObjectURL(mp4Blob);
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `片段对比_${layoutName}_${dateStr}.mp4`;
@@ -6949,21 +7440,18 @@ async function ssExportVideo() {
     const elapsed = ((performance.now() - renderStart) / 1000).toFixed(0);
     progressEl.dataset.state = 'done';
     progressEl.innerHTML =
-      `✅ 导出完成 · ${(mp4Blob.size / 1048576).toFixed(1)}MB · ${elapsed}s · ${canvas.width}×${canvas.height}` +
+      `${icon('check')} 导出完成 · WebCodecs · ${(blob.size / 1048576).toFixed(1)}MB · ${elapsed}s · ${cw}×${ch}` +
       `<br><span style="font-size:11px;color:#666;">浏览器已下载：片段对比_${layoutName}_${dateStr}.mp4</span>`;
-
-    // 清理
-    exportVideos.forEach(vid => { vid.src = ''; vid.load(); });
   } catch (err) {
     console.error('[SpeedScope] 导出失败:', err);
     const progressEl2 = document.getElementById('ssExportVideoProgress');
     if (progressEl2) {
       progressEl2.dataset.state = 'error';
-      progressEl2.textContent = '导出失败: ' + err.message;
+      progressEl2.textContent = '导出失败: ' + (err.message === 'EXPORT_CANCELLED' ? '导出已取消' : err.message);
     }
   } finally {
     exportBtn.disabled = false;
-    exportBtn.textContent = '📹 重新导出视频';
+    setBtnLabel(exportBtn, 'film', '重新导出视频');
     ssState.exporting = false;
   }
 }
@@ -7062,7 +7550,7 @@ function ssOcrTestLoadVideo(v) {
     video.playsInline = true;
     video.preload = 'auto';
     video.src = v.url;
-    const to = setTimeout(() => reject(new Error('视频加载超时')), 30000);
+    const to = setTimeout(() => reject(new Error('视频加载超时')), VIDEO_LOAD_TIMEOUT_MS);
     video.addEventListener('loadedmetadata', () => { clearTimeout(to); resolve(video); }, { once: true });
     video.addEventListener('error', () => {
       clearTimeout(to);
@@ -7262,6 +7750,38 @@ async function ssOcrPPInit() {
   return ssPPOCR.initPromise;
 }
 
+// WASM SIMD 能力探测：PP-OCRv5 依赖 onnxruntime 的 SIMD 指令，缺失时初始化必然失败。
+// 旧版 WebView（如 Chromium 83）不支持，报错时把这个信息直接告诉用户，避免去查不存在的文件。
+// 探测片段是一个最小 wasm 模块：含 v128 类型 (0x7b) 与 0xfd 前缀 SIMD 指令，只有支持 SIMD 才能通过校验。
+function ssWasmSimdSupported() {
+  try {
+    return WebAssembly.validate(new Uint8Array([
+      0, 97, 115, 109, 1, 0, 0, 0,   // magic + version
+      1, 5, 1, 96, 0, 1, 123,        // type section: () -> v128
+      3, 2, 1, 0,                    // function section
+      10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11  // code: i32.const 0; i8x16.splat; ...
+    ]));
+  } catch (_) {
+    return false;
+  }
+}
+
+function ssRuntimeCapabilitiesText() {
+  const simd = ssWasmSimdSupported();
+  const gpu = !!(navigator && navigator.gpu);
+  const wasm = typeof WebAssembly === 'object';
+  return `SIMD ${simd ? '✓' : '✗'} · WebGPU ${gpu ? '✓' : '✗'} · WebAssembly ${wasm ? '✓' : '✗'}`;
+}
+
+function ssOcrInitErrorText(e) {
+  const simd = ssWasmSimdSupported();
+  const caps = ssRuntimeCapabilitiesText();
+  const hint = simd
+    ? '• 模型文件缺失（请确认 ocr/models/ 下两个 PP-OCRv5 *.tar 存在）\n• WASM 运行时未加载（请确认根目录 ort-wasm-simd-threaded.jsep.mjs/.wasm 存在）'
+    : '• 当前浏览器/WebView 不支持 WASM SIMD（需 Chromium 91+）：请更新系统 WebView 或改用桌面版/Chrome';
+  return `PP-OCR 引擎初始化失败：${e.message}\n\n运行环境：${caps}\n\n可能原因：\n${hint}`;
+}
+
 // 用 PP-OCR 识别单个区域
 async function ssOcrPPReadRegion(video, region, kind) {
   const vw = video.videoWidth;
@@ -7318,7 +7838,7 @@ async function ssOcrTestRun() {
     const ok = await ssOcrPPInit();
     if (!ok) throw new Error('初始化失败');
   } catch (e) {
-    showAlert('错误', `PP-OCR 引擎初始化失败：${e.message}\n\n可能原因：\n• 模型文件缺失（请确认 ocr/models/ 下两个 PP-OCRv5 *.tar 存在）\n• WASM 运行时未加载（请确认根目录 ort-wasm-simd-threaded.jsep.mjs/.wasm 存在）`);
+    showAlert('错误', ssOcrInitErrorText(e));
     test.running = false;
     ssOcrTestRender();
     return;
@@ -7431,13 +7951,13 @@ function ssOcrTestRender() {
     <span class="ss-ocr-test-vid-wrap">
       <button class="ss-ocr-test-vid ${v.id === test.videoId ? 'active' : ''}"
               onclick="ssOcrTestSelectVideo('${v.id}')">${escapeHTML(v.name)}</button>
-      <button class="ss-ocr-test-vid-remove" onclick="ssOcrTestRemoveVideo('${v.id}')" aria-label="移除 ${escapeHTML(v.name)}">✕</button>
+      <button class="ss-ocr-test-vid-remove" onclick="ssOcrTestRemoveVideo('${v.id}')" aria-label="移除 ${escapeHTML(v.name)}">${icon('x')}</button>
     </span>
   `).join('');
 
   const uploadHtml = `
     <label class="ss-ocr-test-upload btn btn-secondary">
-      📁 上传视频
+      ${icon('upload')} 上传视频
       <input type="file" id="ss-ocrTestFileInput" accept="video/*" multiple hidden
              onchange="ssOcrTestUploadFiles(this.files); this.value='';">
     </label>
@@ -7506,18 +8026,18 @@ function ssOcrTestRender() {
       </div>
       <div class="ss-ocr-test-actions">
         <button class="btn btn-primary" onclick="ssOcrTestRun()" ${test.running ? 'disabled' : ''}>
-          ${test.running ? '⏳ 识别中…' : '🎲 抽取10帧识别'}
+          ${test.running ? icon('loader', 'icon-spin') + '识别中…' : icon('dice') + '抽取10帧识别'}
         </button>
-        ${test.frames.length > 0 && !test.running ? '<button class="btn btn-secondary" onclick="ssOcrTestSubmit()">💾 提交反馈</button>' : ''}
+        ${test.frames.length > 0 && !test.running ? '<button class="btn btn-secondary" onclick="ssOcrTestSubmit()">' + icon('check') + '提交反馈</button>' : ''}
       </div>
       ${framesHtml}
       <div class="ss-ocr-test-stats">
-        <div class="ss-ocr-test-stats-title">📊 历史准确率</div>
+        <div class="ss-ocr-test-stats-title">${icon('chart')} 历史准确率</div>
         <div class="ss-ocr-test-stats-row">${statsHtml}</div>
         <div class="ss-ocr-test-stats-actions">
-          ${test.history.length > 0 ? '<button class="btn btn-secondary" onclick="ssOcrTestExportData()">📋 复制识别数据</button>' : ''}
-          ${test.history.length > 0 ? '<button class="btn btn-secondary" onclick="ssOcrTestExportThumbs()">🖼 导出区域图像</button>' : ''}
-          ${test.history.length > 0 ? '<button class="btn btn-secondary ss-ocr-test-clear" onclick="ssOcrTestClearHistory()">🗑 清空历史</button>' : ''}
+          ${test.history.length > 0 ? '<button class="btn btn-secondary" onclick="ssOcrTestExportData()">' + icon('copy') + '复制识别数据</button>' : ''}
+          ${test.history.length > 0 ? '<button class="btn btn-secondary" onclick="ssOcrTestExportThumbs()">' + icon('image') + '导出区域图像</button>' : ''}
+          ${test.history.length > 0 ? '<button class="btn btn-secondary ss-ocr-test-clear" onclick="ssOcrTestClearHistory()">' + icon('x') + '清空历史</button>' : ''}
         </div>
       </div>
     </div>
@@ -7616,4 +8136,5 @@ document.addEventListener('DOMContentLoaded', () => {
   init();
   ssOcrTestLoadHistory();
   ssInitExportSliders();
+  renderStoragePanel();
 });

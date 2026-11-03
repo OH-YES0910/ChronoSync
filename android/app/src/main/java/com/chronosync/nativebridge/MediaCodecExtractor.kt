@@ -56,7 +56,11 @@ object MediaCodecExtractor {
         var codec: MediaCodec? = null
 
         try {
-            extractor.setDataSource(videoPath)
+            // setDataSource(String) 会让 mediaextractor 服务进程自己 open 文件（应用私有目录不可达 → 0 轨道），
+            // 由应用进程打开后传 fd 才可靠
+            java.io.FileInputStream(File(videoPath)).use { fis ->
+                extractor.setDataSource(fis.fd)
+            }
 
             // 找视频轨道
             var videoTrackIndex = -1

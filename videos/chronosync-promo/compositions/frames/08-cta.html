@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>08-cta</title>
+    <!-- Frame 08 — CTA：两条入口 | logo-assemble-lockup (Adapt: 双链接卡) | 1920x1080 | 5.5s（末帧） -->
+    <!-- Scenes: 0.05 icon 碎片聚拢 → 0.95 字标 → 1.45 渐变横幅 → 2.1/2.35 双卡上滑 → 2.95 Pages 地址 typewriter → 3.4 仓库缩略 → 4.0 仓库地址 → 4.45 绿色 Release 徽章 → hold -->
+  </head>
+  <body>
+    <template>
+      <style>
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei Bold"), local("Microsoft YaHei");
+          font-weight: 700;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI Bold"), local("Segoe UI");
+          font-weight: 700;
+          font-style: normal;
+        }
+
+        * {
+          box-sizing: border-box;
+        }
+
+        #root {
+          position: absolute;
+          inset: 0;
+          width: 1920px;
+          height: 1080px;
+          overflow: hidden;
+          container-type: size;
+          font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+          color: #fafafa;
+        }
+
+        /* full-bleed deep-ink ground — dedicated clip */
+        .bg {
+          position: absolute;
+          inset: 0;
+          z-index: 0;
+          background:
+            radial-gradient(1200px 760px at 50% 18%, rgba(99, 102, 241, 0.18), rgba(99, 102, 241, 0) 70%),
+            radial-gradient(900px 640px at 82% 92%, rgba(139, 92, 246, 0.12), rgba(139, 92, 246, 0) 72%),
+            #18181b;
+        }
+
+        .rings {
+          position: absolute;
+          inset: 0;
+          z-index: 0;
+        }
+        .ring {
+          position: absolute;
+          left: 50%;
+          top: 24%;
+          border-radius: 50%;
+          border: 1.5px solid rgba(99, 102, 241, 0.14);
+          will-change: transform, opacity;
+        }
+        .ring1 {
+          width: 720px;
+          height: 720px;
+          margin-left: -360px;
+          margin-top: -360px;
+        }
+        .ring2 {
+          width: 1040px;
+          height: 1040px;
+          margin-left: -520px;
+          margin-top: -520px;
+        }
+        .ring3 {
+          width: 1380px;
+          height: 1380px;
+          margin-left: -690px;
+          margin-top: -690px;
+        }
+
+        .stage {
+          position: absolute;
+          inset: 0;
+          z-index: 1;
+        }
+
+        /* ---- lockup: icon fragments + wordmark ---- */
+        .frag {
+          position: absolute;
+          width: 60px;
+          height: 60px;
+          background-image: url("assets/app-icon.png");
+          background-size: 120px 120px;
+          will-change: transform, opacity;
+        }
+        .f1 {
+          left: 700px;
+          top: 64px;
+          background-position: 0 0;
+        }
+        .f2 {
+          left: 760px;
+          top: 64px;
+          background-position: -60px 0;
+        }
+        .f3 {
+          left: 700px;
+          top: 124px;
+          background-position: 0 -60px;
+        }
+        .f4 {
+          left: 760px;
+          top: 124px;
+          background-position: -60px -60px;
+        }
+        .word {
+          position: absolute;
+          left: 856px;
+          top: 82px;
+          font-family: "Segoe UI", sans-serif;
+          font-size: 68px;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+          color: #fafafa;
+          white-space: nowrap;
+          will-change: transform, opacity;
+        }
+
+        /* ---- banner ---- */
+        .banner {
+          position: absolute;
+          left: 50%;
+          top: 224px;
+          margin-left: -320px;
+          width: 640px;
+          height: 92px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          border-radius: 100px;
+          background: linear-gradient(94deg, #6366f1, #8b5cf6);
+          font-size: 46px;
+          font-weight: 700;
+          letter-spacing: 0.05em;
+          color: #fafafa;
+          will-change: transform, opacity;
+        }
+
+        /* ---- dual link cards ---- */
+        .card {
+          position: absolute;
+          top: 360px;
+          width: 840px;
+          height: 470px;
+          border-radius: 18px;
+          background: rgba(30, 30, 36, 0.92);
+          border: 1.5px solid rgba(139, 92, 246, 0.4);
+          overflow: hidden;
+          will-change: transform, opacity;
+        }
+        .cardL {
+          left: 110px;
+        }
+        .cardR {
+          left: 970px;
+        }
+        .card-accent {
+          position: absolute;
+          left: 0;
+          top: 0;
+          width: 100%;
+          height: 5px;
+          background: linear-gradient(90deg, #6366f1, #8b5cf6);
+        }
+
+        /* left card */
+        .leyebrow {
+          position: absolute;
+          left: 48px;
+          top: 52px;
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+          font-size: 30px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          color: #a5b4fc;
+          will-change: transform, opacity;
+        }
+        .ledot {
+          display: block;
+          width: 12px;
+          height: 12px;
+          border-radius: 50%;
+          background: linear-gradient(135deg, #6366f1, #8b5cf6);
+        }
+        .lurl {
+          position: absolute;
+          left: 48px;
+          top: 130px;
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 42px;
+          font-weight: 700;
+          letter-spacing: 0.01em;
+          color: #fafafa;
+          white-space: nowrap;
+        }
+        .lurl .ch {
+          display: inline-block;
+          will-change: transform, opacity;
+        }
+        .lnote {
+          position: absolute;
+          left: 48px;
+          top: 226px;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          font-size: 28px;
+          font-weight: 400;
+          color: #a1a1aa;
+          will-change: transform, opacity;
+        }
+        .lcheck {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          width: 30px;
+          height: 30px;
+          border-radius: 50%;
+          background: rgba(34, 197, 94, 0.16);
+        }
+        .lpill {
+          position: absolute;
+          left: 48px;
+          bottom: 52px;
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+          padding: 14px 30px;
+          border-radius: 100px;
+          background: rgba(99, 102, 241, 0.14);
+          border: 1.5px solid rgba(99, 102, 241, 0.45);
+          font-size: 28px;
+          font-weight: 600;
+          color: #c7d2fe;
+          white-space: nowrap;
+          will-change: transform, opacity;
+        }
+
+        /* right card: repo thumbnail + url + release badge */
+        .thumb {
+          position: absolute;
+          left: 40px;
+          top: 40px;
+          width: 760px;
+          height: 210px;
+          border-radius: 12px;
+          overflow: hidden;
+          border: 1.5px solid rgba(250, 250, 250, 0.14);
+          will-change: transform, opacity;
+        }
+        .thumb img {
+          display: block;
+          width: 760px;
+          margin-top: -46px;
+        }
+        .rlabel {
+          position: absolute;
+          left: 48px;
+          top: 288px;
+          font-size: 30px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          color: #a5b4fc;
+          will-change: transform, opacity;
+        }
+        .rurl {
+          position: absolute;
+          left: 48px;
+          top: 336px;
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 36px;
+          font-weight: 700;
+          color: #fafafa;
+          white-space: nowrap;
+          will-change: transform, opacity;
+        }
+        .rbadge {
+          position: absolute;
+          right: 40px;
+          bottom: 40px;
+          display: inline-flex;
+          align-items: center;
+          gap: 12px;
+          padding: 14px 28px;
+          border-radius: 100px;
+          background: rgba(34, 197, 94, 0.14);
+          border: 1.5px solid rgba(34, 197, 94, 0.55);
+          font-size: 30px;
+          font-weight: 700;
+          color: #4ade80;
+          white-space: nowrap;
+          will-change: transform, opacity;
+        }
+        .rdot {
+          display: block;
+          width: 12px;
+          height: 12px;
+          border-radius: 50%;
+          background: #22c55e;
+        }
+      </style>
+
+      <div
+        id="root"
+        data-composition-id="08-cta"
+        data-width="1920"
+        data-height="1080"
+        data-duration="5.5"
+      >
+        <div class="clip bg" data-start="0" data-duration="5.5" data-track-index="0">
+          <div class="rings">
+            <div class="ring ring1" id="ct08-r1"></div>
+            <div class="ring ring2" id="ct08-r2"></div>
+            <div class="ring ring3" id="ct08-r3"></div>
+          </div>
+        </div>
+
+        <div class="clip stage" data-start="0" data-duration="5.5" data-track-index="1">
+          <div class="frag f1" id="ct08-f1"></div>
+          <div class="frag f2" id="ct08-f2"></div>
+          <div class="frag f3" id="ct08-f3"></div>
+          <div class="frag f4" id="ct08-f4"></div>
+          <div class="word" id="ct08-word">ChronoSync</div>
+
+          <div class="banner" id="ct08-banner">立即体验新版本</div>
+
+          <div class="card cardL" id="ct08-cardL">
+            <div class="card-accent"></div>
+            <div class="leyebrow" id="ct08-leyebrow">
+              <span class="ledot"></span>在线体验
+            </div>
+            <div class="lurl" id="ct08-lurl"></div>
+            <div class="lnote" id="ct08-lnote">
+              <span class="lcheck">
+                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4.5 12.5 L9.8 17.8 L19.5 6.9" fill="none" stroke="#4ade80" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              免安装 · 打开浏览器即用
+            </div>
+            <div class="lpill" id="ct08-lpill">网页版 · 随开随跑</div>
+          </div>
+
+          <div class="card cardR" id="ct08-cardR">
+            <div class="card-accent"></div>
+            <div class="thumb" id="ct08-thumb">
+              <img src="assets/github-repo.png" alt="" />
+            </div>
+            <div class="rlabel" id="ct08-rlabel">GITHUB 仓库</div>
+            <div class="rurl" id="ct08-rurl">github.com/OH-YES0910/ChronoSync</div>
+            <div class="rbadge" id="ct08-rbadge">
+              <span class="rdot"></span>Release 下载
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <script src="assets/gsap.min.js"></script>
+      <script>
+        (function () {
+          window.__timelines = window.__timelines || {};
+          var tl = gsap.timeline({ paused: true });
+
+          // rings breathe in
+          ["#ct08-r1", "#ct08-r2", "#ct08-r3"].forEach(function (sel, i) {
+            tl.fromTo(
+              sel,
+              { scale: 0.82, opacity: 0 },
+              { scale: 1, opacity: 1, duration: 0.9, ease: "power2.out" },
+              0.05 + i * 0.12
+            );
+          });
+
+          // icon fragments converge from four corners (0.05–0.85)
+          var frags = [
+            ["#ct08-f1", -520, -360, -22],
+            ["#ct08-f2", 520, -360, 18],
+            ["#ct08-f3", -520, 360, 20],
+            ["#ct08-f4", 520, 360, -16]
+          ];
+          frags.forEach(function (f) {
+            tl.fromTo(
+              f[0],
+              { x: f[1], y: f[2], rotation: f[3], opacity: 0 },
+              { x: 0, y: 0, rotation: 0, opacity: 1, duration: 0.8, ease: "power3.out" },
+              0.05
+            );
+          });
+
+          // wordmark
+          tl.fromTo(
+            "#ct08-word",
+            { x: -36, opacity: 0 },
+            { x: 0, opacity: 1, duration: 0.45, ease: "power3.out" },
+            0.95
+          );
+
+          // banner spring-pop
+          tl.fromTo(
+            "#ct08-banner",
+            { scale: 0.7, opacity: 0 },
+            { scale: 1, opacity: 1, duration: 0.45, ease: "back.out(1.6)" },
+            1.45
+          );
+
+          // dual cards slide up
+          tl.fromTo(
+            "#ct08-cardL",
+            { y: 70, opacity: 0 },
+            { y: 0, opacity: 1, duration: 0.5, ease: "power3.out" },
+            2.1
+          );
+          tl.fromTo(
+            "#ct08-cardR",
+            { y: 70, opacity: 0 },
+            { y: 0, opacity: 1, duration: 0.5, ease: "power3.out" },
+            2.35
+          );
+
+          // left card internals
+          tl.fromTo(
+            "#ct08-leyebrow",
+            { y: 18, opacity: 0 },
+            { y: 0, opacity: 1, duration: 0.35, ease: "power3.out" },
+            2.55
+          );
+
+          // Pages URL typewriter — deterministic char spans built synchronously
+          var PAGES = "oh-yes0910.github.io/ChronoSync";
+          var host = document.getElementById("ct08-lurl");
+          var spans = [];
+          for (var i = 0; i < PAGES.length; i++) {
+            var s = document.createElement("span");
+            s.className = "ch";
+            s.textContent = PAGES.charAt(i);
+            host.appendChild(s);
+            spans.push(s);
+          }
+          tl.fromTo(
+            spans,
+            { opacity: 0, y: 10 },
+            { opacity: 1, y: 0, duration: 0.24, ease: "power2.out", stagger: 0.035 },
+            2.95
+          );
+
+          tl.fromTo(
+            "#ct08-lnote",
+            { opacity: 0, y: 14 },
+            { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" },
+            3.65
+          );
+          tl.fromTo(
+            "#ct08-lpill",
+            { scale: 0.6, opacity: 0 },
+            { scale: 1, opacity: 1, duration: 0.4, ease: "back.out(1.7)" },
+            4.0
+          );
+
+          // right card internals: repo thumbnail slides in, then url, then release badge
+          tl.fromTo(
+            "#ct08-thumb",
+            { opacity: 0, x: 48 },
+            { opacity: 1, x: 0, duration: 0.5, ease: "power3.out" },
+            3.4
+          );
+          tl.fromTo(
+            "#ct08-rlabel",
+            { opacity: 0, y: 14 },
+            { opacity: 1, y: 0, duration: 0.35, ease: "power3.out" },
+            3.75
+          );
+          tl.fromTo(
+            "#ct08-rurl",
+            { opacity: 0, y: 16 },
+            { opacity: 1, y: 0, duration: 0.4, ease: "power3.out" },
+            4.0
+          );
+          tl.fromTo(
+            "#ct08-rbadge",
+            { scale: 0.3, opacity: 0 },
+            { scale: 1, opacity: 1, duration: 0.45, ease: "back.out(1.9)" },
+            4.45
+          );
+
+          // 4.9–5.5: static hold (final frame settles, no exit)
+
+          window.__timelines["08-cta"] = tl;
+        })();
+      </script>
+    </template>
+  </body>
+</html>

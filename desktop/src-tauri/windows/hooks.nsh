@@ -4,6 +4,7 @@
 ; Icon 指令为编译期指令，放在被 !include 的文件中同样全局生效。
 
 ; 安装器 exe 图标（独立安装包图标，区别于应用秒表图标）
-Icon "C:\Users\houjia\Documents\GitHub\ChronoSync\desktop\src-tauri\icons\installer-icon.ico"
+; 用 ${__FILEDIR__}（本文件所在目录 = src-tauri/windows）拼相对路径，避免写死本机绝对路径
+Icon "${__FILEDIR__}\..\icons\installer-icon.ico"
 ; 卸载器 exe 图标
-UninstallIcon "C:\Users\houjia\Documents\GitHub\ChronoSync\desktop\src-tauri\icons\installer-icon.ico"
+UninstallIcon "${__FILEDIR__}\..\icons\installer-icon.ico"

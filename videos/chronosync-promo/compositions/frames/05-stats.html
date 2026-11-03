@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>05-stats</title>
+  </head>
+  <body>
+    <template>
+      <style>
+        /* ---- required local font declarations (render machine must not guess) ---- */
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Microsoft YaHei";
+          src: local("Microsoft YaHei Bold"), local("Microsoft YaHei");
+          font-weight: 700;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI");
+          font-weight: 400;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI Semibold"), local("Segoe UI");
+          font-weight: 600;
+          font-style: normal;
+        }
+        @font-face {
+          font-family: "Segoe UI";
+          src: local("Segoe UI Bold"), local("Segoe UI");
+          font-weight: 700;
+          font-style: normal;
+        }
+
+        * {
+          box-sizing: border-box;
+        }
+
+        /* Root is styled ONLY via #root — never via a class on the composition element */
+        #root {
+          position: absolute;
+          inset: 0;
+          width: 1920px;
+          height: 1080px;
+          overflow: hidden;
+          container-type: size;
+          font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+          color: #18181b;
+        }
+
+        /* full-bleed cream ground — dedicated clip layer, never on #root */
+        .bg {
+          position: absolute;
+          inset: 0;
+          z-index: 0;
+          background:
+            radial-gradient(1300px 760px at 50% 16%, rgba(99, 102, 241, 0.09), rgba(99, 102, 241, 0) 68%),
+            #fafafa;
+        }
+
+        .stage {
+          position: absolute;
+          inset: 0;
+          z-index: 1;
+        }
+
+        .inner {
+          position: absolute;
+          inset: 0;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          padding-top: 17cqh;
+        }
+
+        .head {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 26px;
+        }
+
+        .accent {
+          display: block;
+          width: 60px;
+          height: 4px;
+          border-radius: 2px;
+          background: linear-gradient(90deg, #6366f1, #8b5cf6);
+          will-change: transform, opacity;
+        }
+
+        .title {
+          display: block;
+          font-size: 4.7cqw;
+          font-weight: 700;
+          line-height: 1.1;
+          letter-spacing: -0.02em;
+          color: #18181b;
+          will-change: transform, opacity;
+        }
+
+        .cards {
+          display: flex;
+          gap: 2.5cqw;
+          margin-top: 68px;
+        }
+
+        .card {
+          position: relative;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 16px;
+          width: 34.4cqw;
+          height: 380px;
+          border-radius: 14px;
+          background: rgba(99, 102, 241, 0.05);
+          border: 1.5px solid rgba(99, 102, 241, 0.2);
+          box-shadow: none;
+          will-change: transform, opacity;
+        }
+
+        .card--win {
+          background: rgba(99, 102, 241, 0.07);
+          border-color: rgba(99, 102, 241, 0.34);
+        }
+
+        .label {
+          display: block;
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 1.7cqw;
+          font-weight: 600;
+          letter-spacing: 0.1em;
+          color: #6b6b6b;
+        }
+
+        .value-row {
+          display: flex;
+          align-items: baseline;
+          gap: 6px;
+        }
+
+        .value {
+          display: block;
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 6.6cqw;
+          font-weight: 700;
+          line-height: 1;
+          letter-spacing: -0.02em;
+          background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+          -webkit-background-clip: text;
+          background-clip: text;
+          color: transparent;
+        }
+
+        .unit {
+          display: block;
+          font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+          font-size: 2.4cqw;
+          font-weight: 600;
+          color: #6b6b6b;
+        }
+
+        .badge {
+          position: absolute;
+          top: -30px;
+          right: -30px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          width: 76px;
+          height: 76px;
+          border-radius: 50%;
+          background: #22c55e;
+          border: 5px solid #fafafa;
+          will-change: transform, opacity;
+        }
+
+        .badge svg {
+          display: block;
+        }
+      </style>
+
+      <div
+        id="root"
+        data-composition-id="05-stats"
+        data-width="1920"
+        data-height="1080"
+        data-duration="3.5"
+      >
+        <!-- full-bleed cream ground -->
+        <div class="clip bg" data-start="0" data-duration="3.5" data-track-index="0"></div>
+
+        <!-- content layer -->
+        <div class="clip stage" data-start="0" data-duration="3.5" data-track-index="1">
+          <div class="inner">
+            <div class="head">
+              <div class="accent" id="stats-accent"></div>
+              <div class="title" id="stats-title">用时统计</div>
+            </div>
+
+            <div class="cards">
+              <div class="card card--win" id="stats-card-a">
+                <div class="label">test_a</div>
+                <div class="value-row">
+                  <div class="value">23.41</div>
+                  <div class="unit">s</div>
+                </div>
+                <div class="badge" id="stats-badge">
+                  <svg width="36" height="36" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      d="M4.5 12.5 L9.8 17.8 L19.5 6.9"
+                      fill="none"
+                      stroke="#fafafa"
+                      stroke-width="3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </div>
+              </div>
+
+              <div class="card" id="stats-card-b">
+                <div class="label">test_b</div>
+                <div class="value-row">
+                  <div class="value">24.08</div>
+                  <div class="unit">s</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <script src="assets/gsap.min.js"></script>
+      <script>
+        window.__timelines = window.__timelines || {};
+        var tl = gsap.timeline({ paused: true });
+
+        // Scene 1 (0–0.5s): title card lands — main visual visible by t=0.5s
+        tl.fromTo(
+          "#stats-title",
+          { opacity: 0, y: 30, scale: 0.96 },
+          { opacity: 1, y: 0, scale: 1, duration: 0.5, ease: "power3.out" },
+          0
+        );
+        tl.fromTo(
+          "#stats-accent",
+          { opacity: 0, scaleX: 0 },
+          { opacity: 1, scaleX: 1, duration: 0.45, ease: "power3.out" },
+          0.15
+        );
+
+        // Scene 2 (0.65–1.95s): the two result cards arrive, one restrained move each
+        tl.fromTo(
+          "#stats-card-a",
+          { opacity: 0, y: 48, scale: 0.94 },
+          { opacity: 1, y: 0, scale: 1, duration: 0.55, ease: "power3.out" },
+          0.65
+        );
+        tl.fromTo(
+          "#stats-card-b",
+          { opacity: 0, y: 48, scale: 0.94 },
+          { opacity: 1, y: 0, scale: 1, duration: 0.55, ease: "power3.out" },
+          1.4
+        );
+
+        // Scene 3 (2.3–2.85s): the winner's green ✓ settles, then the frame holds still
+        tl.fromTo(
+          "#stats-badge",
+          { opacity: 0, scale: 0.2 },
+          { opacity: 1, scale: 1, duration: 0.55, ease: "back.out(1.8)" },
+          2.3
+        );
+
+        window.__timelines["05-stats"] = tl;
+      </script>
+    </template>
+  </body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "provider": "auto",
+  "speed": 1,
+  "lines": [],
+  "bgm": {
+    "mode": "retrieve",
+    "query": "driving energetic tech, modern, 100-120bpm",
+    "blob": "ChronoSync 大版本更新：从一个模式到三端两模式，导出快 19 倍",
+    "arc": "Before → After 对比（老版本现状 → 转折 → 新端 → 新模式 → 性能 → 稳定性 → 轻量化 → CTA）"
+  }
+}

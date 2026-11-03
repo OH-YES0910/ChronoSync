@@ -98,6 +98,8 @@ val mediaCodecInputs = inputs.map {
                 // 入库公共媒体库
                 val finalPath = if (custom.isNotBlank()) outFile.absolutePath
                                 else publishToGallery(outFile, stem, date)
+                // 黑帧自检：抽最终产物的一帧算平均亮度（失败为 null，不影响导出）
+                val luma = measureAvgLuma(finalPath)
                 return JSONObject()
                     .put("size", result.getLong("size"))
                     .put("width", result.getInt("width"))
@@ -105,10 +107,11 @@ val mediaCodecInputs = inputs.map {
                     .put("frames", result.getInt("frames"))
                     .put("elapsedMs", result.getLong("elapsedMs"))
                     .put("path", finalPath)
+                    .put("avgLuma", luma ?: JSONObject.NULL)
                     .put("engine", "MediaCodec硬解+硬编")
             } catch (e: Throwable) {
                 // MediaCodec 失败，回落到 ffmpeg
-                android.util.Log.w("FfmpegExport", "MediaCodec 失败，回落 ffmpeg: ${e.message}")
+                android.util.Log.w("FfmpegExport", "MediaCodec 失败，回落 ffmpeg: ${e.toString()}")
             }
 
             // ===== 回落：FFmpeg 软编（libx264） =====
@@ -205,6 +208,8 @@ val mediaCodecInputs = inputs.map {
                                 else publishToGallery(outFile, stem, date)
                 val size = if (finalPath == outFile.absolutePath) outFile.length()
                            else File(finalPath).length().takeIf { it > 0 } ?: outFile.length()
+                // 黑帧自检：抽最终产物的一帧算平均亮度（失败为 null，不影响导出）
+                val luma = measureAvgLuma(finalPath)
                 return JSONObject()
                     .put("size", size)
                     .put("width", outW)
@@ -212,6 +217,7 @@ val mediaCodecInputs = inputs.map {
                     .put("frames", total)
                     .put("elapsedMs", System.currentTimeMillis() - started)
                     .put("path", finalPath)
+                    .put("avgLuma", luma ?: JSONObject.NULL)
                     .put("engine", "FFmpeg libx264软编")
             }
             val err = synchronized(stderrText) { stderrText.toString().trim() }
@@ -275,7 +281,41 @@ val mediaCodecInputs = inputs.map {
         }
     }
 
-    private fun probeSize(path: String): Pair<Int, Int>? {        val ex = MediaExtractor()
+    /** 抽第 1 秒的一帧，按稀疏采样算 0~255 平均亮度。失败返回 null（绝不影响导出结果）。 */
+    private fun measureAvgLuma(path: String): Double? {
+        return try {
+            val r = android.media.MediaMetadataRetriever()
+            r.setDataSource(path)
+            val bmp = r.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            r.release()
+            if (bmp == null) null else {
+                val w = bmp.width
+                val h = bmp.height
+                val stepX = (w / 64).coerceAtLeast(1)
+                val stepY = (h / 64).coerceAtLeast(1)
+                var sum = 0L
+                var n = 0L
+                var y = 0
+                while (y < h) {
+                    var x = 0
+                    while (x < w) {
+                        val p = bmp.getPixel(x, y)
+                        sum += ((p shr 16 and 0xFF) * 299 + (p shr 8 and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                        n++
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                bmp.recycle()
+                if (n == 0L) null else sum.toDouble() / n
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun probeSize(path: String): Pair<Int, Int>? {
+        val ex = MediaExtractor()
         return try {
             ex.setDataSource(path)
             for (i in 0 until ex.trackCount) {

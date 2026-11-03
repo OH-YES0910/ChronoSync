@@ -36,6 +36,7 @@ fn hide_console(cmd: &mut std::process::Command) {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     pub size: u64,
     pub width: u32,
@@ -45,6 +46,9 @@ pub struct ExportResult {
     pub path: String,
     #[serde(default)]
     pub engine: String,
+    /// 输出视频中间帧的平均亮度（0~255）；用于前端自检黑帧，失败时为 None
+    #[serde(default)]
+    pub avg_luma: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +149,13 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
 
 // ===== ffmpeg 多输入合成导出 =====
 
+/// 查找 ffmpeg.exe（导出与速度帧提取共用）：
+/// 1. 资源目录 bin/（打包资源）
+/// 2. 当前 exe 同目录 bin/（NSIS 安装包布局）
+/// 3. 当前 exe 同目录（ffmpeg.exe 与主程序并列）
+/// 4. 当前工作目录（开发模式）
+/// 5. PATH 环境变量中的 ffmpeg.exe
+/// 6. 兜底：直接按名字调用 ffmpeg（由系统解析）
 fn resolve_ffmpeg(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     if let Ok(dir) = app.path().resource_dir() {
@@ -156,6 +167,23 @@ fn resolve_ffmpeg(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let p = dir.join("bin").join("ffmpeg.exe");
+            if p.exists() {
+                return Ok(p);
+            }
+            let p = dir.join("ffmpeg.exe");
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+    }
+    let cwd_ff = PathBuf::from("ffmpeg.exe");
+    if cwd_ff.exists() {
+        return Ok(cwd_ff);
+    }
+    // 系统 PATH 查找
+    if let Ok(paths) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join("ffmpeg.exe");
             if p.exists() {
                 return Ok(p);
             }
@@ -432,6 +460,8 @@ fn ffmpeg_export(
                 "export-progress",
                 serde_json::json!({"stage": "encode", "pct": 100, "frames": total, "total": total}),
             );
+            // 自检：抽一帧算平均亮度，供前端判断是否黑帧（失败绝不影响导出结果）
+            let avg_luma = measure_avg_luma(&ff, &out_path, (out_dur * 0.5).min(1.0));
             return Ok(ExportResult {
                 size,
                 width: out_w,
@@ -440,6 +470,7 @@ fn ffmpeg_export(
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 path: out_path.to_string_lossy().to_string(),
                 engine: if enc == "libx264" { "FFmpeg libx264软编".into() } else { format!("FFmpeg {enc}硬编") },
+                avg_luma,
             });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -452,6 +483,34 @@ fn ffmpeg_export(
     }
 
     Err(if last_err.is_empty() { "导出失败".into() } else { last_err })
+}
+
+/// 抽取一帧灰度图，返回 0~255 的平均亮度。失败返回 None（绝不影响导出结果）。
+fn measure_avg_luma(ff: &PathBuf, out: &PathBuf, at_sec: f64) -> Option<f64> {
+    let mut cmd = std::process::Command::new(ff);
+    cmd.arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg(format!("{at_sec:.3}"))
+        .arg("-i")
+        .arg(out)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-f")
+        .arg("rawvideo")
+        .arg("-pix_fmt")
+        .arg("gray")
+        .arg("-")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let output = cmd.output().ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let sum: u64 = output.stdout.iter().map(|&b| b as u64).sum();
+    Some(sum as f64 / output.stdout.len() as f64)
 }
 
 /// 终止正在进行的导出：前端看门狗（30 秒无进度回调）超时时调用，对齐安卓 cancelExport
@@ -493,6 +552,102 @@ pub fn get_speed_frames_dir() -> Result<String, String> {
     Ok(speed_frames_dir().to_string_lossy().to_string())
 }
 
+// ===== 历史记录管理：让用户查看并清理上传缓存/速度帧占用的磁盘空间 =====
+// 覆盖两个目录：uploads（上传落盘，48h 自动过期）+ speed_frames（速度曲线抽帧缓存）。
+// 只操作这两个已知目录内的普通文件，绝不递归、绝不触碰其它路径。
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageEntry {
+    /// 分组：'uploads' | 'speedFrames'（前端据此显示分组名）
+    pub group: String,
+    /// 文件名（不含路径）
+    pub name: String,
+    /// 完整路径（删除时回传）
+    pub path: String,
+    /// 字节数
+    pub size: u64,
+    /// 最后修改时间（Unix 毫秒）
+    pub modified_ms: u64,
+}
+
+/// 列出两个缓存目录中的全部文件（含大小与修改时间），按修改时间倒序
+#[tauri::command]
+pub fn list_storage() -> Result<Vec<StorageEntry>, String> {
+    let mut out = Vec::new();
+    let groups: [(&str, PathBuf); 2] = [
+        ("uploads", uploads_dir()),
+        ("speedFrames", speed_frames_dir()),
+    ];
+    for (group, dir) in groups {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let meta = match e.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                out.push(StorageEntry {
+                    group: group.to_string(),
+                    name: e.file_name().to_string_lossy().to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    size: meta.len(),
+                    modified_ms,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    Ok(out)
+}
+
+/// 删除单个缓存文件；路径必须在已知缓存目录内（防误删任意路径），不存在视为已删除
+#[tauri::command]
+pub fn delete_storage(path: String) -> Result<bool, String> {
+    let allowed: [PathBuf; 2] = [uploads_dir(), speed_frames_dir()];
+    let p = PathBuf::from(&path);
+    let in_known_dir = allowed.iter().any(|dir| p.starts_with(dir));
+    if !in_known_dir {
+        return Err("路径不在缓存目录内，已拒绝删除".into());
+    }
+    if !p.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// 清空全部缓存（uploads + speed_frames）；返回删除的字节总数
+#[tauri::command]
+pub fn clear_storage() -> Result<u64, String> {
+    let mut freed: u64 = 0;
+    let dirs: [PathBuf; 2] = [uploads_dir(), speed_frames_dir()];
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    freed += size;
+                }
+            }
+        }
+    }
+    Ok(freed)
+}
+
 /// 删除目录中属于指定 prefix 的旧帧文件（.png/.jpg）。
 /// 上次中途失败的残留会让输出计数校验永远对不上，导致所有快速路径被
 /// 误判失败、掉进逐帧回落（每帧起一个 ffmpeg 进程，极慢）。
@@ -519,6 +674,7 @@ fn cleanup_prefix_files(out_dir: &PathBuf, prefix: &str) {
 /// 返回 "ok" 或错误信息。
 #[tauri::command]
 pub fn extract_speed_frames_batch(
+    app: tauri::AppHandle,
     video_path: String,
     timestamps: Vec<f64>,
     prefix: String,
@@ -527,7 +683,7 @@ pub fn extract_speed_frames_batch(
         return Err("empty timestamps".into());
     }
 
-    let ffmpeg = find_ffmpeg().ok_or_else(|| "未找到 ffmpeg.exe".to_string())?;
+    let ffmpeg = resolve_ffmpeg(&app)?;
 
     let out_dir = speed_frames_dir();
     cleanup_prefix_files(&out_dir, &prefix);
@@ -682,28 +838,6 @@ fn extract_speed_frames_fallback(
         }
     }
     Ok("ok".into())
-}
-
-/// 多路径查找 ffmpeg.exe：
-/// 1. 当前 exe 同目录（NSIS 安装包：`C:\Program Files\ChronoSync\chronosync-native.exe` + ffmpeg.exe）
-/// 2. src-tauri/bin（开发模式）
-/// 3. PATH 环境变量中的 ffmpeg
-fn find_ffmpeg() -> Option<PathBuf> {
-    let candidates = [
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe"))),
-        Some(PathBuf::from("ffmpeg.exe")),
-    ];
-    for c in candidates.iter().flatten() {
-        if c.exists() { return Some(c.clone()); }
-    }
-    // 系统 PATH 查找
-    if let Ok(paths) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let p = dir.join("ffmpeg.exe");
-            if p.exists() { return Some(p); }
-        }
-    }
-    None
 }
 
 fn today_string() -> String {

@@ -286,6 +286,69 @@ class NativeBridge(private val context: Context) {
         }
     }
 
+    // ===== 历史记录管理：查看并清理上传缓存/速度帧占用的空间 =====
+    // 与桌面 list_storage / delete_storage / clear_storage 契约一致。
+    // 只操作 cacheDir/uploads 与 cacheDir/speed_frames 两个已知目录，绝不触碰其它路径。
+
+    private fun knownStorageDirs(): List<File> = listOf(uploadsDir(), speedFramesDir())
+
+    /** 列出缓存文件（JSON 数组字符串，字段 group/name/path/size/modifiedMs），按修改时间倒序；失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun listStorage(): String {
+        return try {
+            val arr = org.json.JSONArray()
+            val groups = listOf("uploads" to uploadsDir(), "speedFrames" to speedFramesDir())
+            val all = mutableListOf<Pair<String, File>>()
+            for ((group, dir) in groups) {
+                dir.listFiles()?.filter { it.isFile }?.forEach { all.add(group to it) }
+            }
+            all.sortByDescending { it.second.lastModified() }
+            for ((group, f) in all) {
+                arr.put(JSONObject()
+                    .put("group", group)
+                    .put("name", f.name)
+                    .put("path", f.absolutePath)
+                    .put("size", f.length())
+                    .put("modifiedMs", f.lastModified()))
+            }
+            arr.toString()
+        } catch (e: Throwable) {
+            "!listStorage: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 删除单个缓存文件；路径必须在已知缓存目录内（防误删任意路径）；JSON 布尔字符串，失败 "!" + 错误 */
+    @JavascriptInterface
+    fun deleteStorage(path: String): String {
+        return try {
+            val f = File(path)
+            if (!knownStorageDirs().any { f.absolutePath.startsWith(it.absolutePath) }) {
+                return "!路径不在缓存目录内，已拒绝删除"
+            }
+            if (!f.exists()) return "false"
+            f.delete().toString()
+        } catch (e: Throwable) {
+            "!deleteStorage: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 清空全部缓存；返回释放的字节数（十进制字符串），失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun clearStorage(): String {
+        return try {
+            var freed = 0L
+            for (dir in knownStorageDirs()) {
+                dir.listFiles()?.filter { it.isFile }?.forEach {
+                    val size = it.length()
+                    if (it.delete()) freed += size
+                }
+            }
+            freed.toString()
+        } catch (e: Throwable) {
+            "!clearStorage: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     /** 用系统播放器打开导出的视频（媒体库 content:// 打开），成功返回 true */
     @JavascriptInterface
     fun openVideo(path: String): Boolean {
