@@ -2335,7 +2335,7 @@ function downloadBlob(blob, ext, layout) {
   const layoutName = { horizontal: '横向', vertical: '竖向', 'top1-bottom2': '上1下2', 'top2-bottom1': '上2下1' }[layout] || layout;
   a.download = `对比视频_${layoutName}_${new Date().toISOString().slice(0, 10)}.${ext}`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);   // 大文件，给浏览器留足读取时间
 }
 
 // 同帧对比：打开所在文件夹（桌面）
@@ -6765,7 +6765,7 @@ function ssExportCSV() {
   a.href = url;
   a.download = `speedscope_${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);   // 立即 revoke 会让浏览器来不及读（下载失败/空文件）
 }
 
 // ===== SpeedScope 导出PNG =====
@@ -6850,7 +6850,7 @@ function ssExportChart() {
   a.href = url;
   a.download = `speedscope_${new Date().toISOString().slice(0, 10)}.svg`;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 // ===== 启用/禁用图表导出按钮 =====
@@ -7435,7 +7435,7 @@ async function ssExportVideo() {
     a.href = url;
     a.download = `片段对比_${layoutName}_${dateStr}.mp4`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 30000);   // 大文件，给浏览器留足读取时间
 
     const elapsed = ((performance.now() - renderStart) / 1000).toFixed(0);
     progressEl.dataset.state = 'done';
