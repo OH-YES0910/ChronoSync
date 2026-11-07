@@ -4726,9 +4726,12 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
   const sampleRate = sampleSlider ? parseInt(sampleSlider.value, 10) || 1 : 1;
 
   // ===== Lockstep 扫描：所有视频同步推进，每批完成后统一刷新图表 =====
+  // 注意：isAndroid 只判断 UA 不够——安卓「浏览器」没有 NativeBridge，
+  // 走原生抽帧分支会直接 ReferenceError。必须确认桥存在才走原生抽帧。
   const isAndroid = /Android/i.test(navigator.userAgent);
+  const hasNativeBridge = isAndroid && !!window.NativeBridge && typeof window.NativeBridge.getSpeedFramesDir === 'function';
   const useTauri = !!(window.__TAURI__ && window.__TAURI__.core);
-  const useFFmpeg = isAndroid || useTauri;
+  const useFFmpeg = hasNativeBridge || useTauri;
 
   // 进度映射：原生路径先抽帧（占前 15%），再逐帧 OCR（占剩余 85%）；
   // 浏览器路径没有抽帧阶段，OCR 直接铺满整段。
@@ -7626,9 +7629,13 @@ async function ssDrainOCRQueue() {
 
 // Worker 数量：每个实例独立占一份模型 + WASM 堆，安卓内存受限压到 2，桌面最多 4
 function ssOcrWorkerCount() {
-  const isAndroid = /Android/i.test(navigator.userAgent);
+  const isAndroid = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
   const cores = navigator.hardwareConcurrency || 4;
-  return Math.max(1, Math.min(isAndroid ? 2 : 4, cores - 2));
+  // 每个 OCR Worker 独立持有 ORT WASM 堆（数百 MB），低内存设备开多个会被系统杀后台
+  const deviceMemory = navigator.deviceMemory || 8;   // GB（Chrome 提供，Safari 无 → 视为充足）
+  const lowMem = deviceMemory <= 4;
+  const cap = lowMem ? 1 : (isAndroid ? 2 : 4);
+  return Math.max(1, Math.min(cap, cores - 2));
 }
 
 // 启动一个 OCR Worker 并等待其模型加载完成。resolve 出 { w, nextId, pending } 句柄

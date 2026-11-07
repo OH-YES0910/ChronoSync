@@ -750,9 +750,11 @@
 
       const timestamp = Math.round(f * frameIntervalUs);
       const keyEvery = Math.max(1, Math.round(fps * 2)); // 2 秒一个关键帧
-      encoder.encode(new VideoFrame(canvas, { timestamp, duration: Math.round(frameIntervalUs) }), {
-        keyFrame: f % keyEvery === 0,
-      });
+      // VideoFrame 持有原生位图内存（1080p 约 9MB/帧），encode 后必须立即 close，
+      // 否则 300 帧全靠 GC 回收，移动端会直接 OOM 被系统杀掉
+      const outFrame = new VideoFrame(canvas, { timestamp, duration: Math.round(frameIntervalUs) });
+      encoder.encode(outFrame, { keyFrame: f % keyEvery === 0 });
+      outFrame.close();
       if (encoder.encodeQueueSize > 8) {
         await new Promise(r => { const t = setInterval(() => { if (encoder.encodeQueueSize <= 4) { clearInterval(t); r(); } }, 4); });
       }
