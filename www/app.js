@@ -2065,7 +2065,13 @@ async function exportVideo() {
   const RESOPTIONS = [480, 720, 1080, 1440, 2160];
   const FPSOPTIONS = [25, 30, 60, 90, 120];
   const BITRATEMULTI = { low: 0.5, normal: 1, high: 2 };
+  const lowMemDevice = (navigator.deviceMemory || 8) <= 4;   // 低内存设备：防 OOM 优先
   let targetRes = RESOPTIONS[document.getElementById('exportRes').value];
+  if (lowMemDevice && targetRes > 720) {
+    targetRes = 720;
+    const resSelect = document.getElementById('exportRes');
+    if (resSelect) resSelect.value = '720';
+  }
   const targetFps = FPSOPTIONS[document.getElementById('exportFps').value];
   const bitrateKey = document.querySelector('.bitrate-btn.active')?.dataset.val || 'normal';
   const bitrateMulti = BITRATEMULTI[bitrateKey];
@@ -2076,7 +2082,9 @@ async function exportVideo() {
     if (resSelect) resSelect.value = '720';
   }
   const baseBitrate = 8_000_000;
-  const bitrate = Math.round(baseBitrate * (targetRes / 1080) * (targetFps / 30) * bitrateMulti);
+  // 码率随合成画面的总像素数走：多路合成的每路都要保住单路 1080p 的码率密度，
+  // 否则双路对比视频的画质会被明显拉低（此前 2 路 1080p 合成只有 8Mbps）。
+  const bitrate = Math.round(baseBitrate * (targetRes / 1080) * (targetFps / 30) * bitrateMulti * videoCount);
 
   // 布局名（用于默认文件名）
   const layoutName = { horizontal: '横向', vertical: '竖向', 'top1-bottom2': '上1下2', 'top2-bottom1': '上2下1', 'grid-4': '2x2网格' }[layout] || layout;
@@ -7225,7 +7233,13 @@ async function ssExportVideo() {
     const RESOPTIONS = [480, 720, 1080, 1440, 2160];
     const FPSOPTIONS = [25, 30, 60, 90, 120];
     const BITRATEMULTI = { low: 0.5, normal: 1, high: 2 };
+    const lowMemDevice = (navigator.deviceMemory || 8) <= 4;   // 低内存设备：防 OOM 优先
     let targetRes = RESOPTIONS[document.getElementById('ssExportRes')?.value || 1];
+    if (lowMemDevice && targetRes > 720) {
+      targetRes = 720;
+      const resSelect = document.getElementById('ssExportRes');
+      if (resSelect) resSelect.value = '720';
+    }
     const targetFps = FPSOPTIONS[document.getElementById('ssExportFps')?.value || 1];
     const bitrateKey = document.querySelector('#ssBitrateBtns .bitrate-btn.active')?.dataset.val || 'normal';
     const bitrateMulti = BITRATEMULTI[bitrateKey];
@@ -7237,10 +7251,11 @@ async function ssExportVideo() {
       if (resSelect) resSelect.value = '720';
     }
 
-    // 码率（原生分支也需要；以目标分辨率为估算基准）
+    // 码率随合成画面总像素数走：多路合成时每一路都要保住单路 1080p 的码率密度
+    //（此前 2 路 1080p 合成只有 8Mbps，画质被腰斩）
     const baseBitrate = 8_000_000;
     const estVh = Math.min(targetRes, 1080);
-    const bitrate = Math.round(baseBitrate * (estVh / 1080) * (targetFps / 30) * bitrateMulti);
+    const bitrate = Math.round(baseBitrate * (estVh / 1080) * (targetFps / 30) * bitrateMulti * videoCount);
 
     const segs = orderedVideos.map(v => ssState.scanResults[v.id]);
     const maxDur = Math.max(...segs.map(s => s.endTime - s.startTime));
@@ -7401,7 +7416,8 @@ async function ssExportVideo() {
     const ch = (layout === 'horizontal') ? vh
       : (layout === 'grid-4' || ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3)) ? vh * 2
       : vh * videoCount;
-    if (cw * ch > 8_000_000) {
+    const maxPixels = (navigator.deviceMemory || 8) <= 4 ? 4_000_000 : 8_000_000;
+    if (cw * ch > maxPixels) {
       throw new Error(`画布太大 (${cw}×${ch} = ${(cw * ch / 1000000).toFixed(1)}MP)，请降低分辨率`);
     }
     progressEl.textContent = `准备编码器...（画面 ${cw}×${ch} @ ${targetFps}fps）`;

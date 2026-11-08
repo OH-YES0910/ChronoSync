@@ -261,16 +261,20 @@
 
   async function selectEncoder(width, height, fps, bitrate) {
     const codecs = ['avc1.640033', 'avc1.640032', 'avc1.640029', 'avc1.42E01F', 'avc1.42E01E'];
-    for (const codec of codecs) {
-      try {
-        const cfg = {
-          codec, width, height, bitrate, framerate: fps,
-          avc: { format: 'avc' },
-          latencyMode: 'quality',
-        };
-        const s = await VideoEncoder.isConfigSupported(cfg);
-        if (s && s.supported) return cfg;
-      } catch (_) {}
+    // 两轮：先硬编偏好；环境没有硬编时回落软编（headless/部分移动浏览器）
+    for (const hw of ['prefer-hardware', 'no-preference']) {
+      for (const codec of codecs) {
+        try {
+          const cfg = {
+            codec, width, height, bitrate, framerate: fps,
+            avc: { format: 'avc' },
+            latencyMode: 'quality',
+            hardwareAcceleration: hw,
+          };
+          const s = await VideoEncoder.isConfigSupported(cfg);
+          if (s && s.supported) return cfg;
+        } catch (_) {}
+      }
     }
     return null;
   }
@@ -512,12 +516,16 @@
     const encCfg = await selectEncoder(vw, vh, fps, bitrate);
     if (!encCfg) throw new Error('浏览器不支持 WebCodecs H.264 编码');
 
+    // 低内存设备：收紧画布上限与解码前瞻窗口（防 OOM 被系统杀）
+    const lowMem = (navigator.deviceMemory || 8) <= 4;
+
     // 画布
     let cw, ch;
     if (layout === 'horizontal') { cw = vw * videoCount; ch = vh; }
     else if (layout === 'grid-4' || ((layout === 'top1-bottom2' || layout === 'top2-bottom1') && videoCount === 3)) { cw = vw * 2; ch = vh * 2; }
     else { cw = vw; ch = vh * videoCount; }
-    if (cw * ch > 8_000_000) throw new Error(`画布太大 (${cw}×${ch})，请降低分辨率`);
+    const maxPixels = lowMem ? 4_000_000 : 8_000_000;
+    if (cw * ch > maxPixels) throw new Error(`画布太大 (${cw}×${ch})，请降低分辨率`);
 
     const canvas = new OffscreenCanvas(cw, ch);
     const ctx = canvas.getContext('2d', { alpha: false });
@@ -638,7 +646,8 @@
 
     // 前瞻窗口：解码器始终比消费点多喂 LOOKAHEAD 帧，输出按播出顺序自然到达，
     // 全程无需 flush（只在喂完整个视频的 EOF 时 flush 一次收尾）。
-    const LOOKAHEAD = 12;
+    // 前瞻窗口按设备内存收紧（每帧约 3MB 原生内存）
+    const LOOKAHEAD = lowMem ? 8 : 12;
 
     const needSample = (i, idx) => {
       // 确保解码器已喂到 idx + LOOKAHEAD（dts 顺序喂入，倒退 seek 时重置解码器）
@@ -756,7 +765,11 @@
       encoder.encode(outFrame, { keyFrame: f % keyEvery === 0 });
       outFrame.close();
       if (encoder.encodeQueueSize > 8) {
-        await new Promise(r => { const t = setInterval(() => { if (encoder.encodeQueueSize <= 4) { clearInterval(t); r(); } }, 4); });
+        const qStart = performance.now();
+        await new Promise((r, rej) => { const t = setInterval(() => {
+          if (encError) { clearInterval(t); rej(encError); return; }
+          if (encoder.encodeQueueSize <= 4 || performance.now() - qStart > 60000) { clearInterval(t); r(); }
+        }, 4); });
       }
 
       if (f % Math.max(1, Math.floor(fps)) === 0 || f === totalFrames - 1) {
