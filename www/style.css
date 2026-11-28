@@ -3227,13 +3227,11 @@ tr.corrected .ocr-value { color: #888; text-decoration: line-through; }
   height: 56px;
   display: grid;
   place-items: center;
-  border-radius: 16px;
-  background: var(--primary-light);
-  color: var(--primary);
   filter: none;
 }
 
-.brand-icon .icon { width: 30px; height: 30px; stroke-width: 1.7; }
+/* 品牌图标 = 应用图标的 3D 秒表本体（不做底色圆角章） */
+.brand-icon .brand-icon-img { width: 56px; height: 56px; display: block; }
 
 .recent-row {
   max-width: 900px;
