@@ -279,162 +279,139 @@
     return null;
   }
 
-  // demux：解析 MP4 的 moov→trak→stbl，拿到样本表 + avcC。
-  // 内存策略：不把整个文件读进内存——只分窗读 box 头与 moov（样本表），
-  // 样本数据在解码时按需从 Blob 分窗读（见 ensureData），低内存设备不再有整文件缓冲。
-  // 轨选择：遍历所有 trak，取「视频轨」（stsd 内含 avc1+avcC）；音轨/字幕轨一律忽略。
-  // 不支持：分段式 MP4（moof）、HEVC/VP9/AV1 源（明确报错）。
+  // —— 按源编码构造 VideoDecoder 配置（codec 字符串 + description）——
+  // description 一律从源文件按位读子 box 记录（avcC/hvcC/av1C，vp09 不需要）；
+  // codec 字符串优先用 mp4box 给出的（精确），构造值只作兜底，最后逐个 isConfigSupported 试。
+  function hex2(x) { return x.toString(16).toUpperCase().padStart(2, '0'); }
+  function avcCodecString(desc) {
+    // avcC 记录：[0] 版本, [1] profile, [2] compat, [3] level
+    if (!desc || desc.length < 4) return null;
+    return 'avc1.' + hex2(desc[1]) + hex2(desc[2]) + hex2(desc[3]);
+  }
+  function hevcCodecString(desc) {
+    // hvcC 记录：[0] 版本, [1] tier|profile, [2..6) compat, [6..12) constraint, [12] level
+    if (!desc || desc.length < 23) return null;
+    const b1 = desc[1];
+    const profileIdc = b1 & 0x1f;
+    const tier = ((b1 >> 5) & 1) ? 'H' : 'L';
+    const compat = ((desc[2] << 24) | (desc[3] << 16) | (desc[4] << 8) | desc[5]) >>> 0;
+    const compatStr = compat.toString(16).replace(/^0+/, '') || '0';
+    const cb = [];
+    for (let i = 6; i < 12; i++) cb.push(desc[i]);
+    while (cb.length && cb[cb.length - 1] === 0) cb.pop();
+    const cs = cb.length ? cb.map(x => hex2(x)).join('') : 'B0';
+    return 'hvc1.' + profileIdc + '.' + compatStr + '.' + tier + desc[12] + '.' + cs;
+  }
+  function vp9CodecString(vpC) {
+    // vpC 记录：[0] 版本, [1] flags, [2] profile, [3] level, [4] bitDepth
+    if (!vpC || vpC.length < 5) return null;
+    return 'vp09.' + hex2(vpC[2]) + '.' + hex2(vpC[3]) + '.' + hex2(vpC[4]);
+  }
+  function av1CodecString(av1C) {
+    // av1C 记录：[0] marker|version, [1] profile|level, [2] tier|bitdepth|mono|sub
+    if (!av1C || av1C.length < 4) return null;
+    const profile = (av1C[1] >> 5) & 7;
+    const level = av1C[1] & 0x1f;
+    const tier = ((av1C[2] >> 7) & 1) ? 'M' : 'L';
+    const high = (av1C[2] >> 6) & 1;
+    const twelve = (av1C[2] >> 5) & 1;
+    const depth = high ? (twelve ? 12 : 10) : 8;
+    return 'av01.' + profile + '.' + String(level).padStart(2, '0') + tier + '.' + String(depth).padStart(2, '0');
+  }
+  async function isDecSupported(cfg) {
+    try { const r = await VideoDecoder.isConfigSupported(cfg); return !!(r && r.supported); } catch (_) { return false; }
+  }
+  async function firstSupported(cands, desc, w, h, withDesc) {
+    for (const codec of cands) {
+      if (!codec) continue;
+      const cfg = { codec, codedWidth: w, codedHeight: h };
+      if (withDesc) cfg.description = desc;
+      if (await isDecSupported(cfg)) return cfg;
+    }
+    return null;
+  }
+  async function buildDecoderConfig(codecString, entry, blob) {
+    const type = entry.type;
+    const w = entry.width || 640, h = entry.height || 360;
+    // 从源文件按位读描述记录（mp4box 的子 box 保留 start/hdr_size/size）
+    let desc = null;
+    for (const b of (entry.boxes || [])) {
+      if (['avcC', 'hvcC', 'av1C', 'vpC'].includes(b.type)) {
+        desc = new Uint8Array(await blob.slice(b.start + b.hdr_size, b.start + b.size).arrayBuffer());
+        break;
+      }
+    }
+    if (type === 'avc1') {
+      const cands = [codecString, avcCodecString(desc),
+        'avc1.640033', 'avc1.640032', 'avc1.640029', 'avc1.42E01F', 'avc1.42E01E'];
+      return firstSupported(cands, desc, w, h, true);
+    }
+    if (type === 'hvc1' || type === 'hev1') {
+      const cands = [codecString, hevcCodecString(desc),
+        'hvc1.1.6.L93.B0', 'hvc1.2.4.L153.B0', 'hvc1.1.6.L120.90', 'hvc1.1.6.L153.B0', 'hev1.1.6.L93.B0'];
+      return firstSupported(cands, desc, w, h, true);
+    }
+    if (type === 'vp09') {
+      // VP9 帧自描述，WebCodecs 不需要 description
+      const cands = [codecString, vp9CodecString(desc), 'vp09.00.10.08'];
+      return firstSupported(cands, desc, w, h, false);
+    }
+    if (type === 'av01') {
+      const cands = [codecString, av1CodecString(desc),
+        'av01.0.04M.08', 'av01.0.08M.08', 'av01.0.10M.08'];
+      return firstSupported(cands, desc, w, h, true);
+    }
+    return null;
+  }
+
+  // demux：mp4box.js（GPAC）负责 MP4 解析——多轨选视频轨、分段式 MP4（fMP4）、
+  // co64/stsc 边界等全部由它处理；本函数只负责选轨 + 抽取解码器配置 + 样本表映射。
+  // 内存策略：文件以 4MB 分块喂给 mp4box（不整读进内存），mp4box 解析完即释放；
+  // 样本数据在解码时按需从 Blob 分窗读（ensureData）。
+  // 编码支持范围 = WebCodecs VideoDecoder 支持的编码（avc1/hvc1/vp09/av01，随平台）；
+  // 不支持的编码（如 MPEG-4 part 2）会明确报错。输出一律重编码为 H.264。
   async function demuxMp4(fileOrUrl, onProgress) {
-    // 统一成 Blob（字符串 URL → fetch().blob()；都不整读进内存）
+    // 统一成 Blob（字符串 URL → fetch().blob()；不整读进内存）
     const blob = fileOrUrl instanceof Blob ? fileOrUrl
       : (fileOrUrl instanceof ArrayBuffer ? new Blob([fileOrUrl]) : await (await fetch(fileOrUrl)).blob());
 
-    const readBuf = async (off, len) => new Uint8Array(await blob.slice(off, off + len).arrayBuffer());
-
-    // —— 顶层遍历：逐个读 box 头（mdat 跳过不读），定位 moov / 检测 fMP4 ——
-    let moovBuf = null, fragmented = false;
-    let off = 0;
-    while (off + 8 <= blob.size) {
-      const hdr = await readBuf(off, 16);
-      const hdv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
-      let size = hdv.getUint32(0, false);
-      const type = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
-      let headerSize = 8;
-      if (size === 1) { size = Number(hdv.getBigUint64(8, false)); headerSize = 16; }
-      else if (size === 0) { size = blob.size - off; }
-      if (size < headerSize || off + size > blob.size) throw new Error('MP4: box 结构损坏');
-      if (type === 'moof') fragmented = true;
-      if (type === 'moov') {
-        if (size > 256 * 1024 * 1024) throw new Error('MP4: moov 异常过大');
-        moovBuf = await readBuf(off, size);   // moov 全量（样本表通常 < 2MB）
-        break;
-      }
-      off += size;
+    // —— mp4box 解析：4MB 分块喂入（appendBuffer/flush 全程同步，喂完即知成败）——
+    const mp4 = MP4Box.createFile();
+    let info = null;
+    let parseErr = null;
+    mp4.onReady = (i) => { info = i; };
+    mp4.onError = (e) => { parseErr = new Error('MP4 解析失败：' + (e && e.message || e || '文件不是有效的 MP4')); };
+    const CHUNK = 4 * 1024 * 1024;
+    for (let off = 0; off < blob.size; off += CHUNK) {
+      const ab = await blob.slice(off, off + CHUNK).arrayBuffer();
+      ab.fileStart = off;
+      mp4.appendBuffer(ab);
     }
-    if (!moovBuf) throw new Error('MP4: 未找到 moov（仅支持 MP4 源）');
-    if (fragmented) throw new Error('MP4: 分段式封装（fMP4/moof）暂不支持，请用普通 MP4 源');
+    mp4.flush();
+    if (parseErr) throw parseErr;
+    if (!info) throw new Error('MP4 解析失败：未找到 moov（文件不完整或不是 MP4）');
 
-    // —— moov 内部解析工具（坐标都相对 moovBuf）——
-    const dv = new DataView(moovBuf.buffer, moovBuf.byteOffset, moovBuf.byteLength);
-    const boxType = (o) => String.fromCharCode(moovBuf[o + 4], moovBuf[o + 5], moovBuf[o + 6], moovBuf[o + 7]);
-    const walk = (start, end, cb) => {
-      let o = start;
-      while (o + 8 <= end) {
-        let size = dv.getUint32(o, false);
-        const type = boxType(o);
-        let h = 8;
-        if (size === 1) { size = Number(dv.getBigUint64(o + 8, false)); h = 16; }
-        else if (size === 0) { size = end - o; }
-        if (size < h || o + size > end) break;
-        cb(type, o + h, o + size);
-        o += size;
-      }
-    };
+    // —— 选视频轨（音轨/字幕轨忽略）——
+    if (!info.videoTracks || !info.videoTracks.length) throw new Error('MP4: 未找到视频轨（文件可能只有音轨）');
+    const vt = info.videoTracks[0];
+    const trak = (mp4.moov.traks || []).find(t => t.samples && t.samples.length && t.samples[0].track_id === vt.id);
+    if (!trak) throw new Error('MP4: 未找到视频轨对应的样本表');
 
-    // —— 解析单个 trak 的全部样本表字段（一次遍历收齐）——
-    function parseTrak(trakStart, trakEnd) {
-      const c = { timescale: 90000, avcC: null, hevc: false, isVideo: false,
-        sizes: [], chunkOffsets: [], stsc: [], stts: [], keyframes: new Set(), w: 0, h: 0 };
-      walk(trakStart, trakEnd, (t, s, e) => {
-        if (t !== 'mdia') return;
-        walk(s, e, (t2, s2, e2) => {
-          if (t2 === 'mdhd') {
-            const v = dv.getUint8(s2);
-            const base = v === 1 ? s2 + 4 + 16 : s2 + 4 + 8;
-            c.timescale = dv.getUint32(base + 4, false) || c.timescale;
-          } else if (t2 === 'minf') {
-            walk(s2, e2, (t3, s3, e3) => {
-              if (t3 !== 'stbl') return;
-              walk(s3, e3, (t4, s4) => {
-                if (t4 === 'stsd') {
-                  const cnt = dv.getUint32(s4 + 4, false);
-                  let o = s4 + 8;
-                  for (let i = 0; i < cnt; i++) {
-                    const entrySize = dv.getUint32(o, false);
-                    const entryType = boxType(o);
-                    // VisualSampleEntry：宽高在 box 起始 +32/+34
-                    if (entryType === 'avc1') { c.isVideo = true; c.w = dv.getUint16(o + 32, false); c.h = dv.getUint16(o + 34, false); }
-                    if (entryType === 'hvc1' || entryType === 'hev1') { c.hevc = true; c.isVideo = true; }
-                    // 子 box 在固定区 78 字节之后（avcC 等）
-                    let p = o + 8 + 78;
-                    const entryEnd = o + entrySize;
-                    while (p + 8 <= entryEnd) {
-                      const cs = dv.getUint32(p, false);
-                      const ct = boxType(p);
-                      if (ct === 'avcC') { c.avcC = moovBuf.slice(p + 8, p + cs); c.isVideo = true; break; }
-                      p += cs;
-                      if (cs < 8) break;
-                    }
-                    o += entrySize;
-                  }
-                } else if (t4 === 'stsz') {
-                  const fixed = dv.getUint32(s4 + 4, false);
-                  const n = dv.getUint32(s4 + 8, false);
-                  if (fixed !== 0) { for (let i = 0; i < n; i++) c.sizes.push(fixed); }
-                  else { for (let i = 0; i < n; i++) c.sizes.push(dv.getUint32(s4 + 12 + i * 4, false)); }
-                } else if (t4 === 'stco') {
-                  const n = dv.getUint32(s4 + 4, false);
-                  for (let i = 0; i < n; i++) c.chunkOffsets.push(dv.getUint32(s4 + 8 + i * 4, false));
-                } else if (t4 === 'co64') {
-                  const n = dv.getUint32(s4 + 4, false);
-                  for (let i = 0; i < n; i++) c.chunkOffsets.push(Number(dv.getBigUint64(s4 + 8 + i * 8, false)));
-                } else if (t4 === 'stsc') {
-                  const n = dv.getUint32(s4 + 4, false);
-                  for (let i = 0; i < n; i++) c.stsc.push({ first: dv.getUint32(s4 + 8 + i * 12, false), per: dv.getUint32(s4 + 12 + i * 12, false) });
-                } else if (t4 === 'stts') {
-                  const n = dv.getUint32(s4 + 4, false);
-                  for (let i = 0; i < n; i++) c.stts.push({ count: dv.getUint32(s4 + 8 + i * 8, false), delta: dv.getUint32(s4 + 12 + i * 8, false) });
-                } else if (t4 === 'stss') {
-                  const n = dv.getUint32(s4 + 4, false);
-                  for (let i = 0; i < n; i++) c.keyframes.add(dv.getUint32(s4 + 8 + i * 4, false) - 1);
-                }
-              });
-            });
-          }
-        });
-      });
-      return c;
-    }
+    // —— 解码器配置：按源编码构造 codec 字符串与 description ——
+    const entry = trak.mdia.minf.stbl.stsd.entries[0];
+    const decCfg = await buildDecoderConfig(vt.codec, entry, blob);
+    if (!decCfg) throw new Error('MP4: 视频编码 ' + (entry.type || vt.codec) + ' 无法在浏览器解码');
 
-    // —— 遍历所有 trak，选「视频轨」（stsd 含 avc1+avcC）——
-    const candidates = [];
-    walk(8, moovBuf.length, (t, s, e) => { if (t === 'trak') candidates.push(parseTrak(s, e)); });
-    if (!candidates.length) throw new Error('MP4: 未找到任何轨');
-    const videoTrak = candidates.find(c => c.avcC);
-    if (!videoTrak) {
-      if (candidates.some(c => c.hevc)) throw new Error('源视频为 H.265，浏览器解码器不支持，请用 H.264 源');
-      throw new Error('MP4: 未找到 H.264 视频轨（文件可能只有音轨）');
-    }
-
-    if (!videoTrak.sizes.length || !videoTrak.chunkOffsets.length) throw new Error('MP4: 样本表为空');
-
-    // —— stco/stsc 展平：chunk → 样本 offset ——
-    const samples = [];
-    let si = 0;
-    const perChunk = (chunkIdx) => {
-      let cur = null;
-      for (const e of videoTrak.stsc) { if (chunkIdx >= e.first) cur = e; else break; }
-      return cur ? cur.per : 1;
-    };
-    for (let c = 0; c < videoTrak.chunkOffsets.length && si < videoTrak.sizes.length; c++) {
-      let p = videoTrak.chunkOffsets[c];
-      const n = perChunk(c + 1);
-      for (let k = 0; k < n && si < videoTrak.sizes.length; k++) {
-        samples.push({ off: p, size: videoTrak.sizes[si] });
-        p += videoTrak.sizes[si];
-        si++;
-      }
-    }
-    // stts 展平成 dts
-    const dtsList = [];
-    let t0 = 0;
-    for (const e of videoTrak.stts) for (let i = 0; i < e.count; i++) { dtsList.push(t0); t0 += e.delta; }
+    // —— 样本表映射 ——
+    const samples = trak.samples.map(s => ({ off: s.offset, size: s.size, dts: s.dts, key: !!s.is_sync }));
 
     return {
       blob, fileSize: blob.size,
-      width: videoTrak.w, height: videoTrak.h, timescale: videoTrak.timescale,
-      samples: samples.map((s, i) => ({ ...s, dts: dtsList[i] ?? i, key: videoTrak.keyframes.has(i) })),
-      avcC: videoTrak.avcC,
+      width: entry.width || vt.track_width, height: entry.height || vt.track_height,
+      timescale: vt.timescale,
+      samples,
+      decCfg,
+      codec: vt.codec,
     };
   }
 
@@ -595,9 +572,9 @@
       });
       // 需要 SPS/PPS：用 avcC 拼 description（avcC 本身就是 description）
       dec.configure({
-        codec: 'avc1.640029',
+        codec: d.decCfg.codec,
         codedWidth: d.width || vw, codedHeight: d.height || vh,
-        description: d.avcC,
+        description: d.decCfg.description,
       });
       return dec;
     }
@@ -758,7 +735,8 @@
 
     onProgress('mux', 1, null);
     // 必须用编码器自己的 avcC（其 SPS 尺寸=编码尺寸），源视频的 SPS 尺寸不同会导致解码错乱
-    const blob = muxer.finish(encDescription || (demuxes.length ? demuxes[0].avcC : null));
+    if (!encDescription) throw new Error('编码器未产出描述信息');
+    const blob = muxer.finish(encDescription);
     return blob;
   }
 
