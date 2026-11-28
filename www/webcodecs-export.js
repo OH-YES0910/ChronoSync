@@ -280,203 +280,161 @@
   }
 
   // demux：解析 MP4 的 moov→trak→stbl，拿到样本表 + avcC。
-  // 支持：avc1/H.264、普通 MP4（isom/mp42/msnsh）。HEVC/VP9/AV1 源 → 不支持（报错提示）。
+  // 内存策略：不把整个文件读进内存——只分窗读 box 头与 moov（样本表），
+  // 样本数据在解码时按需从 Blob 分窗读（见 ensureData），低内存设备不再有整文件缓冲。
+  // 轨选择：遍历所有 trak，取「视频轨」（stsd 内含 avc1+avcC）；音轨/字幕轨一律忽略。
+  // 不支持：分段式 MP4（moof）、HEVC/VP9/AV1 源（明确报错）。
   async function demuxMp4(fileOrUrl, onProgress) {
-    // Blob → 直接读；ArrayBuffer → 原样；字符串 URL → fetch
-    let buf;
-    if (fileOrUrl instanceof ArrayBuffer) buf = fileOrUrl;
-    else if (typeof Blob !== 'undefined' && fileOrUrl instanceof Blob) buf = await fileOrUrl.arrayBuffer();
-    else buf = await (await fetch(fileOrUrl)).arrayBuffer();
-    const dv = new DataView(buf);
-    const u8 = new Uint8Array(buf);
+    // 统一成 Blob（字符串 URL → fetch().blob()；都不整读进内存）
+    const blob = fileOrUrl instanceof Blob ? fileOrUrl
+      : (fileOrUrl instanceof ArrayBuffer ? new Blob([fileOrUrl]) : await (await fetch(fileOrUrl)).blob());
 
-    function boxType(off) { return String.fromCharCode(dv.getUint8(off + 4), dv.getUint8(off + 5), dv.getUint8(off + 6), dv.getUint8(off + 7)); }
-    function boxSize(off) { return dv.getUint32(off, false); }
-    function walk(start, end, cb) {
-      let off = start;
-      while (off + 8 <= end) {
-        let size = boxSize(off);
-        const type = boxType(off);
-        let headerSize = 8;
-        if (size === 1) { // largesize
-          size = Number(dv.getBigUint64(off + 8, false));
-          headerSize = 16;
-        } else if (size === 0) { size = end - off; }
-        if (size < headerSize || off + size > end) break;
-        cb(type, off + headerSize, off + size, size);
-        off += size;
+    const readBuf = async (off, len) => new Uint8Array(await blob.slice(off, off + len).arrayBuffer());
+
+    // —— 顶层遍历：逐个读 box 头（mdat 跳过不读），定位 moov / 检测 fMP4 ——
+    let moovBuf = null, fragmented = false;
+    let off = 0;
+    while (off + 8 <= blob.size) {
+      const hdr = await readBuf(off, 16);
+      const hdv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+      let size = hdv.getUint32(0, false);
+      const type = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
+      let headerSize = 8;
+      if (size === 1) { size = Number(hdv.getBigUint64(8, false)); headerSize = 16; }
+      else if (size === 0) { size = blob.size - off; }
+      if (size < headerSize || off + size > blob.size) throw new Error('MP4: box 结构损坏');
+      if (type === 'moof') fragmented = true;
+      if (type === 'moov') {
+        if (size > 256 * 1024 * 1024) throw new Error('MP4: moov 异常过大');
+        moovBuf = await readBuf(off, size);   // moov 全量（样本表通常 < 2MB）
+        break;
       }
+      off += size;
     }
+    if (!moovBuf) throw new Error('MP4: 未找到 moov（仅支持 MP4 源）');
+    if (fragmented) throw new Error('MP4: 分段式封装（fMP4/moof）暂不支持，请用普通 MP4 源');
 
-    // 找 moov
-    let moovOff = -1, moovEnd = -1;
-    walk(0, buf.byteLength, (t, s, e) => { if (t === 'moov') { moovOff = s; moovEnd = e; } });
-    if (moovOff < 0) throw new Error('MP4: 未找到 moov（仅支持 MP4 源） bufBytes=' + buf.byteLength);
+    // —— moov 内部解析工具（坐标都相对 moovBuf）——
+    const dv = new DataView(moovBuf.buffer, moovBuf.byteOffset, moovBuf.byteLength);
+    const boxType = (o) => String.fromCharCode(moovBuf[o + 4], moovBuf[o + 5], moovBuf[o + 6], moovBuf[o + 7]);
+    const walk = (start, end, cb) => {
+      let o = start;
+      while (o + 8 <= end) {
+        let size = dv.getUint32(o, false);
+        const type = boxType(o);
+        let h = 8;
+        if (size === 1) { size = Number(dv.getBigUint64(o + 8, false)); h = 16; }
+        else if (size === 0) { size = end - o; }
+        if (size < h || o + size > end) break;
+        cb(type, o + h, o + size);
+        o += size;
+      }
+    };
 
-    let trak = null;
-    walk(moovOff, moovEnd, (t, s, e) => { if (t === 'trak') { trak = { start: s, end: e }; } });
-    if (!trak) throw new Error('MP4: 未找到视频轨');
-
-    let avcC = null, h264 = false, hevc = false;
-    let timescale = 90000;
-    const stszSizes = [];
-    const stcoOffsets = [];
-    const sttsDeltas = [];
-    walk(trak.start, trak.end, (t, s, e) => {
-      if (t !== 'mdia') return;
-      walk(s, e, (t2, s2, e2) => {
-        if (t2 === 'mdhd') {
-          const v = dv.getUint8(s2);
-          const base = v === 1 ? s2 + 4 + 16 : s2 + 4 + 8;
-          timescale = dv.getUint32(base + 4, false) || timescale;
-        } else if (t2 === 'minf') {
-          walk(s2, e2, (t3, s3, e3) => {
-            if (t3 !== 'stbl') return;
-            walk(s3, e3, (t4, s4, e4) => {
-              if (t4 === 'stsd') {
-                // stsd → entry（avc1）→ avcC
-                const cnt = dv.getUint32(s4 + 4, false);
-                let off = s4 + 8;
-                for (let i = 0; i < cnt; i++) {
-                  const entrySize = dv.getUint32(off, false);
-                  const entryType = boxType(off);
-                  if (entryType === 'avc1') h264 = true;
-                  if (entryType === 'hvc1' || entryType === 'hev1') hevc = true;
-                  // 在 entry 里找 avcC
-                  let p = off + 8 + 78; // avc1 固定头部
-                  const entryEnd = off + entrySize;
-                  while (p + 8 <= entryEnd) {
-                    const cSize = dv.getUint32(p, false);
-                    const cType = boxType(p);
-                    if (cType === 'avcC') {
-                      avcC = u8.slice(p + 8, p + cSize);
-                      h264 = true;
-                      break;
+    // —— 解析单个 trak 的全部样本表字段（一次遍历收齐）——
+    function parseTrak(trakStart, trakEnd) {
+      const c = { timescale: 90000, avcC: null, hevc: false, isVideo: false,
+        sizes: [], chunkOffsets: [], stsc: [], stts: [], keyframes: new Set(), w: 0, h: 0 };
+      walk(trakStart, trakEnd, (t, s, e) => {
+        if (t !== 'mdia') return;
+        walk(s, e, (t2, s2, e2) => {
+          if (t2 === 'mdhd') {
+            const v = dv.getUint8(s2);
+            const base = v === 1 ? s2 + 4 + 16 : s2 + 4 + 8;
+            c.timescale = dv.getUint32(base + 4, false) || c.timescale;
+          } else if (t2 === 'minf') {
+            walk(s2, e2, (t3, s3, e3) => {
+              if (t3 !== 'stbl') return;
+              walk(s3, e3, (t4, s4) => {
+                if (t4 === 'stsd') {
+                  const cnt = dv.getUint32(s4 + 4, false);
+                  let o = s4 + 8;
+                  for (let i = 0; i < cnt; i++) {
+                    const entrySize = dv.getUint32(o, false);
+                    const entryType = boxType(o);
+                    // VisualSampleEntry：宽高在 box 起始 +32/+34
+                    if (entryType === 'avc1') { c.isVideo = true; c.w = dv.getUint16(o + 32, false); c.h = dv.getUint16(o + 34, false); }
+                    if (entryType === 'hvc1' || entryType === 'hev1') { c.hevc = true; c.isVideo = true; }
+                    // 子 box 在固定区 78 字节之后（avcC 等）
+                    let p = o + 8 + 78;
+                    const entryEnd = o + entrySize;
+                    while (p + 8 <= entryEnd) {
+                      const cs = dv.getUint32(p, false);
+                      const ct = boxType(p);
+                      if (ct === 'avcC') { c.avcC = moovBuf.slice(p + 8, p + cs); c.isVideo = true; break; }
+                      p += cs;
+                      if (cs < 8) break;
                     }
-                    p += cSize;
-                    if (cSize < 8) break;
+                    o += entrySize;
                   }
-                  off += entrySize;
+                } else if (t4 === 'stsz') {
+                  const fixed = dv.getUint32(s4 + 4, false);
+                  const n = dv.getUint32(s4 + 8, false);
+                  if (fixed !== 0) { for (let i = 0; i < n; i++) c.sizes.push(fixed); }
+                  else { for (let i = 0; i < n; i++) c.sizes.push(dv.getUint32(s4 + 12 + i * 4, false)); }
+                } else if (t4 === 'stco') {
+                  const n = dv.getUint32(s4 + 4, false);
+                  for (let i = 0; i < n; i++) c.chunkOffsets.push(dv.getUint32(s4 + 8 + i * 4, false));
+                } else if (t4 === 'co64') {
+                  const n = dv.getUint32(s4 + 4, false);
+                  for (let i = 0; i < n; i++) c.chunkOffsets.push(Number(dv.getBigUint64(s4 + 8 + i * 8, false)));
+                } else if (t4 === 'stsc') {
+                  const n = dv.getUint32(s4 + 4, false);
+                  for (let i = 0; i < n; i++) c.stsc.push({ first: dv.getUint32(s4 + 8 + i * 12, false), per: dv.getUint32(s4 + 12 + i * 12, false) });
+                } else if (t4 === 'stts') {
+                  const n = dv.getUint32(s4 + 4, false);
+                  for (let i = 0; i < n; i++) c.stts.push({ count: dv.getUint32(s4 + 8 + i * 8, false), delta: dv.getUint32(s4 + 12 + i * 8, false) });
+                } else if (t4 === 'stss') {
+                  const n = dv.getUint32(s4 + 4, false);
+                  for (let i = 0; i < n; i++) c.keyframes.add(dv.getUint32(s4 + 8 + i * 4, false) - 1);
                 }
-              } else if (t4 === 'stsz') {
-                const sampleSize = dv.getUint32(s4 + 4, false);
-                const cnt = dv.getUint32(s4 + 8, false);
-                if (sampleSize !== 0) { for (let i = 0; i < cnt; i++) stszSizes.push(sampleSize); }
-                else { for (let i = 0; i < cnt; i++) stszSizes.push(dv.getUint32(s4 + 12 + i * 4, false)); }
-              } else if (t4 === 'stco') {
-                const cnt = dv.getUint32(s4 + 4, false);
-                for (let i = 0; i < cnt; i++) stcoOffsets.push(dv.getUint32(s4 + 8 + i * 4, false));
-              } else if (t4 === 'co64') {
-                const cnt = dv.getUint32(s4 + 4, false);
-                for (let i = 0; i < cnt; i++) stcoOffsets.push(Number(dv.getBigUint64(s4 + 8 + i * 8, false)));
-              } else if (t4 === 'stts') {
-                const cnt = dv.getUint32(s4 + 4, false);
-                for (let i = 0; i < cnt; i++) {
-                  sttsDeltas.push({ count: dv.getUint32(s4 + 8 + i * 8, false), delta: dv.getUint32(s4 + 12 + i * 8, false) });
-                }
-              }
-            });
-          });
-        }
-      });
-    });
-
-    if (hevc && !h264) throw new Error('源视频为 H.265，浏览器解码器不支持，请用 H.264 源');
-    if (!h264 || !avcC) throw new Error('MP4: 未找到 H.264 轨（avc1）');
-    if (!stszSizes.length || !stcoOffsets.length) throw new Error('MP4: 样本表为空');
-
-    // 展平：chunk → 样本 offset
-    const sampleOffsets = [];
-    let si = 0;
-    for (const chunkOff of stcoOffsets) {
-      let p = chunkOff;
-      // stsc 简化：每 chunk 的样本数未知（未解析 stsc），用累计法 —— 精确解析 stsc：
-      // 这里偷懒：直接用「全部样本逐个排」假设 1 chunk = N sample 与 stsz 总数对齐。
-      // 精确实现见下：我们先重新解析 stsc。
-      break;
-    }
-    // —— 精确解析 stsc ——
-    const stscList = [];
-    walk(trak.start, trak.end, (t, s, e) => {
-      if (t !== 'mdia') return;
-      walk(s, e, (t2, s2, e2) => {
-        if (t2 !== 'minf') return;
-        walk(s2, e2, (t3, s3, e3) => {
-          if (t3 !== 'stbl' || t3 === 'stsc') return;
-          walk(s3, e3, (t4, s4, e4) => {
-            if (t4 !== 'stsc') return;
-            const cnt = dv.getUint32(s4 + 4, false);
-            for (let i = 0; i < cnt; i++) {
-              stscList.push({
-                first: dv.getUint32(s4 + 8 + i * 12, false),
-                per: dv.getUint32(s4 + 12 + i * 12, false),
               });
-            }
-          });
+            });
+          }
         });
       });
-    });
-    // chunk k (1-based) 的样本数
-    const perChunk = (chunkIdx /* 1-based */) => {
+      return c;
+    }
+
+    // —— 遍历所有 trak，选「视频轨」（stsd 含 avc1+avcC）——
+    const candidates = [];
+    walk(8, moovBuf.length, (t, s, e) => { if (t === 'trak') candidates.push(parseTrak(s, e)); });
+    if (!candidates.length) throw new Error('MP4: 未找到任何轨');
+    const videoTrak = candidates.find(c => c.avcC);
+    if (!videoTrak) {
+      if (candidates.some(c => c.hevc)) throw new Error('源视频为 H.265，浏览器解码器不支持，请用 H.264 源');
+      throw new Error('MP4: 未找到 H.264 视频轨（文件可能只有音轨）');
+    }
+
+    if (!videoTrak.sizes.length || !videoTrak.chunkOffsets.length) throw new Error('MP4: 样本表为空');
+
+    // —— stco/stsc 展平：chunk → 样本 offset ——
+    const samples = [];
+    let si = 0;
+    const perChunk = (chunkIdx) => {
       let cur = null;
-      for (const e of stscList) { if (chunkIdx >= e.first) cur = e; else break; }
+      for (const e of videoTrak.stsc) { if (chunkIdx >= e.first) cur = e; else break; }
       return cur ? cur.per : 1;
     };
-    let sIdx = 0;
-    for (let c = 0; c < stcoOffsets.length && sIdx < stszSizes.length; c++) {
-      let p = stcoOffsets[c];
+    for (let c = 0; c < videoTrak.chunkOffsets.length && si < videoTrak.sizes.length; c++) {
+      let p = videoTrak.chunkOffsets[c];
       const n = perChunk(c + 1);
-      for (let k = 0; k < n && sIdx < stszSizes.length; k++) {
-        sampleOffsets.push({ off: p, size: stszSizes[sIdx] });
-        p += stszSizes[sIdx];
-        sIdx++;
+      for (let k = 0; k < n && si < videoTrak.sizes.length; k++) {
+        samples.push({ off: p, size: videoTrak.sizes[si] });
+        p += videoTrak.sizes[si];
+        si++;
       }
     }
     // stts 展平成 dts
     const dtsList = [];
     let t0 = 0;
-    for (const e of sttsDeltas) for (let i = 0; i < e.count; i++) { dtsList.push(t0); t0 += e.delta; }
-
-    // 关键帧表 stss（可选）
-    const keyframes = new Set();
-    walk(trak.start, trak.end, (t, s, e) => {
-      if (t !== 'mdia') return;
-      walk(s, e, (t2, s2, e2) => {
-        if (t2 !== 'minf') return;
-        walk(s2, e2, (t3, s3, e3) => {
-          if (t3 !== 'stbl') return;
-          walk(s3, e3, (t4, s4, e4) => {
-            if (t4 !== 'stss') return;
-            const cnt = dv.getUint32(s4 + 4, false);
-            for (let i = 0; i < cnt; i++) keyframes.add(dv.getUint32(s4 + 8 + i * 4, false) - 1);
-          });
-        });
-      });
-    });
-
-    // 找 width/height/avcC 里的 SPS/PPS 给解码器（解码器其实只要 description）
-    let width = 0, height = 0;
-    walk(trak.start, trak.end, (t, s, e) => {
-      if (t !== 'mdia') return;
-      walk(s, e, (t2, s2, e2) => {
-        if (t2 !== 'minf') return;
-        walk(s2, e2, (t3, s3, e3) => {
-          if (t3 !== 'stbl') return;
-          walk(s3, e3, (t4, s4) => {
-            if (t4 !== 'stsd') return;
-            // avc1 32~36 是 width/height
-            width = dv.getUint16(s4 + 32, false);
-            height = dv.getUint16(s4 + 34, false);
-          });
-        });
-      });
-    });
+    for (const e of videoTrak.stts) for (let i = 0; i < e.count; i++) { dtsList.push(t0); t0 += e.delta; }
 
     return {
-      buf, u8, dv,
-      width, height, timescale,
-      samples: sampleOffsets.map((s, i) => ({ ...s, dts: dtsList[i] ?? i, key: keyframes.has(i) })),
-      avcC,
+      blob, fileSize: blob.size,
+      width: videoTrak.w, height: videoTrak.h, timescale: videoTrak.timescale,
+      samples: samples.map((s, i) => ({ ...s, dts: dtsList[i] ?? i, key: videoTrak.keyframes.has(i) })),
+      avcC: videoTrak.avcC,
     };
   }
 
@@ -649,7 +607,22 @@
     // 前瞻窗口按设备内存收紧（每帧约 3MB 原生内存）
     const LOOKAHEAD = lowMem ? 8 : 12;
 
-    const needSample = (i, idx) => {
+    // 每路缓存一个数据窗（默认 4MB）：样本按序消费，命中窗口直接取，越界重读
+    const dataWin = demuxes.map(() => null);   // { start, end, u8 }
+    async function ensureData(i, off, size) {
+      const d = demuxes[i];
+      if (d.win && off >= d.win.start && off + size <= d.win.end) {
+        return d.win.u8.subarray(off - d.win.start, off - d.win.start + size);
+      }
+      const WIN = lowMem ? 2 * 1024 * 1024 : 4 * 1024 * 1024;
+      const start = Math.max(0, off);
+      const end = Math.min(d.fileSize, Math.max(start + WIN, start + size));
+      const u8 = new Uint8Array(await d.blob.slice(start, end).arrayBuffer());
+      d.win = { start, end, u8 };
+      return u8.subarray(off - start, off - start + size);
+    }
+
+    const needSample = async (i, idx) => {
       // 确保解码器已喂到 idx + LOOKAHEAD（dts 顺序喂入，倒退 seek 时重置解码器）
       const d = demuxes[i];
       if (!decoders[i]) decoders[i] = makeDecoder(i);
@@ -669,11 +642,12 @@
       const upto = Math.min(d.samples.length, idx + 1 + LOOKAHEAD);
       while (decCursor[i] < upto) {
         const s = d.samples[decCursor[i]];
-        // EncodedVideoChunk 内部会拷贝，直接传视图省一次 memcpy
+        // 样本数据按需从 Blob 分窗读（EncodedVideoChunk 内部会拷贝）
+        const data = await ensureData(i, s.off, s.size);
         decoders[i].decode(new EncodedVideoChunk({
           type: s.key ? 'key' : 'delta',
           timestamp: Math.round(s.dts / d.timescale * 1e6),
-          data: d.u8.subarray(s.off, s.off + s.size),
+          data,
         }));
         decCursor[i]++;
       }
@@ -747,7 +721,7 @@
       for (let i = 0; i < inputs.length; i++) {
         if (f >= plans[i].length) continue;   // 该路已到结尾，留黑
         const idx = plans[i][f];
-        needSample(i, idx);
+        await needSample(i, idx);
         const frame = await takeFrame(i, idx);
         frames.push({ i, frame });
       }
