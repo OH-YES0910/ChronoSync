@@ -1,6 +1,6 @@
 # ChronoSyncNative（桌面版）
 
-Tauri v2 壳 + 原生 ffmpeg 导出。UI 100% 复用仓库里的网页资产——`tauri.conf.json` 的
+Tauri v2 壳 + 原生 ffmpeg 导出（视频未持久化到磁盘时回退 WebCodecs）。UI 100% 复用仓库里的网页资产——`tauri.conf.json` 的
 `frontendDist` 直接指向 `../../www`，改网页不需要任何同步步骤。
 
 ## 构建前准备
