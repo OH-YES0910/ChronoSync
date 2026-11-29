@@ -6639,27 +6639,79 @@ function ssOcrCorrectReset(videoId, idx) {
 }
 
 // ===== SpeedScope 导出CSV =====
+function ssCell(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const str = String(v);
+  return /[",\n\r]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+}
+
+function ssGameTimeText(sec) {
+  if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '';
+  const m = Math.floor(sec / 60);
+  const secPart = Math.floor(sec % 60);
+  const ms = Math.round((sec - Math.floor(sec)) * 1000);
+  return String(m).padStart(2, '0') + ':' + String(secPart).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
+}
+
+function ssToKmh(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '';
+  return Number((v * (ssState.speedUnit === 'mph' ? 1.609344 : 1)).toFixed(3));
+}
+
 function ssExportCSV() {
-  const unit = ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H';
-  let csv = 'Video,Time(s),Speed(' + unit + '),RealSpeed(' + unit + '),Distance(%)\n';
+  const headers = ['序号', '导出偏好', '局内时间', '局内时间秒', '速度_kmh',
+    'OCR原始时间', 'OCR原始时间秒', 'OCR原始速度_kmh',
+    '修正后时间', '修正后时间秒', '修正后速度_kmh',
+    '视频位置秒', '采集方式', '手动真值锁定', 'OCR置信度',
+    '时间已修正', '速度已修正', '速度修正原因'];
+  const lines = [headers.map(ssCell).join(',')];
+  let index = 0;
 
   ssState.videos.forEach(v => {
     const data = ssState.speedData[v.id];
     if (!data) return;
     data.forEach(d => {
-      // 跳过 OCR 未识别的行（speed 为 null）
       if (d.speed == null || !isFinite(d.speed)) return;
-      csv += `"${v.name}",${d.time.toFixed(3)},${d.speed.toFixed(1)},${ssDashToReal(d.speed).toFixed(1)},${d.distance.toFixed(1)}\n`;
+      index += 1;
+      const t = d.time;
+      const rawTimer = (d.originalTimerVal !== undefined && d.originalTimerVal !== null)
+        ? d.originalTimerVal : d.timerVal;
+      const curTimer = d.timerVal;
+      const rawSpeed = (d.originalSpeed !== undefined && d.originalSpeed !== null)
+        ? d.originalSpeed : d.speed;
+      const curSpeed = (ssState.speedMode === 'real' ? ssDashToReal(d.speed) : d.speed);
+      const fields = [
+        index,
+        '修正后数据',
+        ssGameTimeText(t),
+        Number(t.toFixed(3)),
+        ssToKmh(curSpeed),
+        ssGameTimeText(rawTimer),
+        (typeof rawTimer === 'number' && isFinite(rawTimer)) ? Number(rawTimer.toFixed(3)) : '',
+        ssToKmh(rawSpeed),
+        ssGameTimeText(curTimer),
+        (typeof curTimer === 'number' && isFinite(curTimer)) ? Number(curTimer.toFixed(3)) : '',
+        ssToKmh(curSpeed),
+        (typeof d.rawTime === 'number' && isFinite(d.rawTime)) ? Number(d.rawTime.toFixed(3)) : '',
+        'OCR',
+        d.userCorrected || d.userCorrectedTimer ? '是' : '否',
+        '',
+        d.userCorrectedTimer ? '是' : '否',
+        d.userCorrected ? '是' : '否',
+        '',
+      ];
+      lines.push(fields.map(ssCell).join(','));
     });
   });
 
+  const csv = lines.join('\n') + '\n';
   const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = `speedscope_${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);   // 立即 revoke 会让浏览器来不及读（下载失败/空文件）
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 // ===== SpeedScope 导出PNG =====
