@@ -1,0 +1,15 @@
+{
+  "version": "2.0.0",
+  "versionCode": 4,
+  "date": "2026-11-29",
+  "changelog": [
+    "新增客户端更新检查：发现新版本时弹窗展示更新内容，并引导下载安装",
+    "速度曲线 CSV 导出改为通用遥测表格格式，便于与其他分析工具互通",
+    "片段对比微调边界后，导出预估的时长与体积会同步重算",
+    "移除原生端左下角的运行日志悬浮按钮"
+  ],
+  "files": {
+    "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.0/ChronoSync-2.0.0-windows-x64-setup.exe",
+    "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.0/ChronoSync-2.0.0-android-arm64.apk"
+  }
+}

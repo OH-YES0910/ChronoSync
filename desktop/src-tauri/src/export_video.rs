@@ -861,3 +861,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
+
+
+/// 用系统默认浏览器打开外部链接（更新下载等）。
+#[tauri::command]
+pub fn open_external(url: String) -> Result<(), String> {
+    // 仅允许 http/https，避免误打开本地路径或其他协议
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("仅支持 http/https 链接".to_string());
+    }
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "start", "", &url]);
+    hide_console(&mut cmd);
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}

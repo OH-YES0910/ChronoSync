@@ -49,6 +49,24 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun platform(): String = "android"
 
+    /** 当前应用 versionCode，供更新检查比较 */
+    @JavascriptInterface
+    fun appVersionCode(): Int = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+
+    /** 用系统浏览器打开外部链接（更新下载等） */
+    @JavascriptInterface
+    fun openUrl(url: String): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // ===== 上传文件持久化（供原生导出读盘，契约同 Tauri）=====
 
     private fun uploadsDir(): File = File(context.cacheDir, "uploads").apply { mkdirs() }
