@@ -304,128 +304,8 @@ function csLog(tag, msg, thumb = null) {
     const ts = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
     csLogs.push({ ts, tag: String(tag), msg: String(msg).slice(0, 500), thumb });
     if (csLogs.length > CS_LOG_MAX) csLogs.splice(0, csLogs.length - CS_LOG_MAX);
-    // 持久化时剥离缩略图（体积大）
-    try { localStorage.setItem('csLogs', JSON.stringify(csLogs.slice(-200).map(l => ({ ts: l.ts, tag: l.tag, msg: l.msg })))); } catch (_) {}
   } catch (_) {}
 }
-// console.warn/error 自动进日志
-['warn', 'error'].forEach(level => {
-  const orig = console[level].bind(console);
-  console[level] = function(...args) {
-    try {
-      csLog('console.' + level, args.map(x => {
-        if (x instanceof Error) return x.message;
-        if (typeof x === 'object' && x !== null) { try { return JSON.stringify(x).slice(0, 300); } catch (_) { return String(x); } }
-        return String(x);
-      }).join(' '));
-    } catch (_) {}
-    orig(...args);
-  };
-});
-function csLogText() {
-  return csLogs.map(l => `[${l.ts}][${l.tag}] ${l.msg}`).join('\n');
-}
-// 悬浮日志面板（仅原生环境显示）
-function csEnsureLogUI() {
-  const isNative = !!(ssNBOk || (window.__TAURI__ && window.__TAURI__.core));
-  if (!isNative || document.getElementById('csLogFab')) return;
-  const style = document.createElement('style');
-  style.textContent = `
-    #csLogFab{position:fixed;left:10px;bottom:10px;z-index:99990;width:34px;height:34px;border-radius:50%;
-      border:1px solid rgba(255,255,255,.15);background:rgba(30,30,34,.72);color:#aaa;font-size:16px;
-      display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:.7;transition:opacity .15s;}
-    #csLogFab:hover{opacity:1}
-    #csLogModal{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;}
-    #csLogModal.hidden{display:none!important}
-    .csLogBox{width:min(720px,92vw);max-height:82vh;background:#1b1b1f;color:#cfd3dc;border-radius:12px;
-      border:1px solid #333;display:flex;flex-direction:column;overflow:hidden;}
-    .csLogHead{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid #333;font-size:13px;}
-    .csLogHead b{flex:1}
-    .csLogBtns button{margin-left:6px;padding:4px 10px;font-size:12px;border-radius:6px;border:1px solid #444;
-      background:#26262b;color:#cfd3dc;cursor:pointer;}
-    .csLogBody{flex:1;overflow:auto;padding:10px 14px;font:11px/1.5 Consolas,monospace;white-space:pre-wrap;word-break:break-all;color:#9aa3af;}
-    .csThumb{max-width:200px;display:block;margin:3px 0 8px;border:1px solid #444;border-radius:4px;image-rendering:pixelated;}
-  `;
-  document.head.appendChild(style);
-  const fab = document.createElement('div');
-  fab.id = 'csLogFab'; fab.title = '运行日志'; fab.innerHTML = icon('copy');
-  const modal = document.createElement('div');
-  modal.id = 'csLogModal'; modal.className = 'hidden';
-  modal.innerHTML = `
-    <div class="csLogBox">
-      <div class="csLogHead"><b>${icon('copy')} 运行日志</b><span id="csLogCount" style="color:#888"></span>
-        <span class="csLogBtns">
-          <button onclick="csCopyLogs()">复制</button>
-          <button onclick="csExportLogFile()">导出txt</button>
-          <button onclick="csClearLogs()">清空</button>
-          <button onclick="document.getElementById('csLogModal').classList.add('hidden')">关闭</button>
-        </span>
-      </div>
-      <div class="csLogBody" id="csLogBody"></div>
-    </div>`;
-  fab.addEventListener('click', () => {
-    const body = modal.querySelector('#csLogBody');
-    // 带缩略图的条目用 DOM 构建，其余纯文本
-    body.textContent = '';
-    if (csLogs.length === 0) body.textContent = '(暂无日志)';
-    const frag = document.createDocumentFragment();
-    for (const l of csLogs) {
-      const div = document.createElement('div');
-      div.textContent = `[${l.ts}][${l.tag}] ${l.msg}`;
-      frag.appendChild(div);
-      if (l.thumb) {
-        const img = document.createElement('img');
-        img.src = l.thumb;
-        img.className = 'csThumb';
-        frag.appendChild(img);
-      }
-    }
-    body.appendChild(frag);
-    body.scrollTop = body.scrollHeight;
-    modal.querySelector('#csLogCount').textContent = `${csLogs.length} 条`;
-    modal.classList.remove('hidden');
-  });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.classList.add('hidden'); });
-  document.body.appendChild(fab);
-  document.body.appendChild(modal);
-}
-async function csCopyLogs() {
-  const text = csLogText();
-try { await navigator.clipboard.writeText(text); showAlert('已复制', '日志已复制到剪贴板', 'copy'); }
-    catch (_) {
-      const ta = document.createElement('textarea');
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); showAlert('已复制', '日志已复制到剪贴板', 'copy'); } catch (e) { showAlert('复制失败', e && e.message || '无法复制到剪贴板', 'x-circle'); }
-      ta.remove();
-    }
-}
-async function csExportLogFile() {
-  const text = csLogText();
-  if (!text) { showAlert('提示', '暂无日志', 'copy'); return; }
-  // 安卓原生：写入下载目录；其余环境：浏览器下载
-  try {
-    if (ssNBOk && window.NativeBridge.saveTextFile) {
-      const d = new Date();
-      const name = `chronosync-log-${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}.txt`;
-      const p = window.NativeBridge.saveTextFile(name, text);
-      showAlert(p ? '已保存' : '保存失败', p ? `已保存到下载目录:\n${p}` : '无法写入日志文件', p ? 'copy' : 'x-circle');
-      return;
-    }
-  } catch (e) { /* 回落浏览器下载 */ }
-  const blob = new Blob([text], { type: 'text/plain' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'chronosync-log.txt';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-}
-function csClearLogs() {
-  csLogs.length = 0;
-  try { localStorage.removeItem('csLogs'); } catch (_) {}
-  const body = document.getElementById('csLogBody');
-  if (body) body.textContent = '(已清空)';
-}
-
 function escapeHTML(s) {
   if (!s) return '';
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -4608,6 +4488,9 @@ async function ssSegNudgeFrame(videoId, which, delta) {
   ssSegUpdateFineTunePos(videoId);
   ssSegUpdateDurationText(videoId);
 
+  // 边界偏移后重算导出预估的时长/体积（预估用最长片段的墙钟时长）
+  try { ssRefreshExportUI(); } catch (_) {}
+
   // 重 OCR 新边界的计时器，用时精确到毫秒后三位
   ssSegReOcrBoundaryTimer(videoId, which);
 }
@@ -7098,7 +6981,6 @@ const ssNB = window.NativeBridge;
 const ssNBOk = !!(ssNB && typeof ssNB.version === 'function' && /^phase[23]/.test(String(ssNB.version())));
 csLog('bridge', `检测 NativeBridge=${!!ssNB} 可用=${ssNBOk} version=${ssNB ? String(ssNB.version()) : '无'}`);
 csLog('bridge', `Tauri=${!!(window.__TAURI__ && window.__TAURI__.core)} UA=${navigator.userAgent.slice(0, 120)}`);
-try { csEnsureLogUI(); } catch (_) {}
 let ssNativeExportSeq = 0;
 window.__onNativeExport = function (payload) {
   if (typeof window.__onNativeExportOnce === 'function') window.__onNativeExportOnce(payload);
