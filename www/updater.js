@@ -4,7 +4,7 @@
 
   // 更新清单源：Gitee 优先，失败回退 GitHub
   const UPDATE_URLS = [
-    'https://harry09217891.gitee.io/ChronoSync/update.json',
+    'https://gitee.com/harry09217891/ChronoSync/raw/main/www/update.json',
     'https://oh-yes0910.github.io/ChronoSync/update.json'
   ];
   const CURRENT_VERSION = '2.0.0';
