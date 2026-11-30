@@ -1,20 +1,21 @@
 {
-  "version": "2.0.1",
-  "versionCode": 5,
+  "version": "2.0.2",
+  "versionCode": 6,
   "date": "2026-11-30",
   "changelog": [
-    "更新下载改为应用内进度显示，下载完成后可直接点击安装",
-    "更新弹窗按钮换成更沉稳的深蓝与墨绿配色",
-    "桌面安装包恢复默认安装界面样式"
+    "历史记录改为任务存档：每次识别结果存为一条记录，包含视频原件、采样点与参数",
+    "历史记录支持查看详情、长按删除单条、一键清除全部，取消自动清理",
+    "返回主页时自动保存当前识别结果，退出应用时兜底保存",
+    "首页版本标签显示真实版本号，并提示可点击检查更新"
   ],
   "files": {
     "gitee": {
-      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.1/ChronoSync-2.0.1-windows-x64-setup.exe",
-      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.1/ChronoSync-2.0.1-android-arm64.apk"
+      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.2/ChronoSync-2.0.2-windows-x64-setup.exe",
+      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.2/ChronoSync-2.0.2-android-arm64.apk"
     },
     "github": {
-      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.1/ChronoSync-2.0.1-windows-x64-setup.exe",
-      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.1/ChronoSync-2.0.1-android-arm64.apk"
+      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.2/ChronoSync-2.0.2-windows-x64-setup.exe",
+      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.2/ChronoSync-2.0.2-android-arm64.apk"
     }
   }
 }
