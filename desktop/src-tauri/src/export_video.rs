@@ -1076,3 +1076,9 @@ pub fn clear_history() -> Result<u64, String> {
     }
     Ok(freed)
 }
+
+/// 前端存档完成后调用：真正关闭窗口（配合 CloseRequested 拦截）。
+#[tauri::command]
+pub fn close_window(window: tauri::Window) {
+    let _ = window.destroy();
+}

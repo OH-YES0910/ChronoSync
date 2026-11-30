@@ -245,17 +245,23 @@ async function csHistorySaveChronosync() {
   }
 }
 
-// 供原生在应用退到后台/关闭时调用（安卓 onPause、桌面关闭前）
+// 供原生在应用退到后台/关闭时调用（安卓 onPause、桌面关闭前）；返回 Promise 便于等待完成
 window.csSaveHistoryOnExit = function () {
+  const tasks = [];
   try {
-    if ((ssState.videos || []).length) csHistorySaveSpeedscope();
-    if ((state.videos || []).length) csHistorySaveChronosync();
+    if ((ssState.videos || []).length) tasks.push(Promise.resolve(csHistorySaveSpeedscope()).catch(() => {}));
+    if ((state.videos || []).length) tasks.push(Promise.resolve(csHistorySaveChronosync()).catch(() => {}));
   } catch (_) {}
+  return Promise.all(tasks);
 };
-// 桌面/网页关闭窗口前尽力存档（IPC 可能被中断，主要依赖返回主页时保存 + 120s 兜底）
-window.addEventListener('beforeunload', () => {
-  try { window.csSaveHistoryOnExit(); } catch (_) {}
-});
+
+// 桌面端：Rust 拦截窗口关闭后先发事件，这里存档完成再真正关闭
+if (window.__TAURI__ && window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+  window.__TAURI__.event.listen('cs://close-requested', async () => {
+    try { await window.csSaveHistoryOnExit(); } catch (_) {}
+    try { await window.__TAURI__.core.invoke('close_window'); } catch (_) {}
+  }).catch(() => {});
+}
 
 // 兜底：识别完成后 2 分钟静默存档一次，避免没按返回键直接退出应用导致结果丢失
 let _csHistoryFallbackTimer = null;
@@ -1839,6 +1845,8 @@ async function analyzeVideos() {
     
     await calculateBestOffset();
     ssProgressTo(fillEl, 100);
+    // 识别完成立即存档一次（同帧对比：视频 + 逐帧读数 + 偏移；sig 去重）
+    try { csHistorySaveChronosync(); } catch (_) {}
     
     // 构建各视频偏移显示
     const offsetSummary = state.videos.filter(v => state.frames[v.id] && state.frames[v.id].length >= 2)
@@ -3922,7 +3930,8 @@ async function ssAnalyzeVideos() {
     if (exportSectionErr) { exportSectionErr.classList.add('hidden'); exportSectionErr.style.display = 'none'; }
   } finally {
     ssState.scanning = false;
-    // 兜底存档：正常路径是用户按返回离开时保存，这里防止直接退出应用丢结果
+    // 识别完成立即存档一次（sig 去重，返回主页时不会重复存），再保留定时兜底
+    try { csHistorySaveSpeedscope(); } catch (_) {}
     try { csScheduleHistoryFallback(); } catch (_) {}
     // 重新启用分析按钮
     const analyzeBtn2 = document.getElementById('ss-nextBtn2');
