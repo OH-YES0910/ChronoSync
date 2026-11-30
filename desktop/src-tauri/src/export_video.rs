@@ -875,3 +875,37 @@ pub fn open_external(url: String) -> Result<(), String> {
     hide_console(&mut cmd);
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
+
+
+/// 下载更新包到下载目录（原生 HTTP 下载，不经过 JS 大文件桥接）。
+#[tauri::command]
+pub fn download_file(url: String, file_name: String) -> Result<String, String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("仅支持 http/https 链接".to_string());
+    }
+    let safe: String = file_name.chars()
+        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if safe.is_empty() { return Err("无效的文件名".to_string()); }
+    let dir = dirs::download_dir().ok_or_else(|| "无法获取下载目录".to_string())?;
+    let path = dir.join(&safe);
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-L", "--fail", "--retry", "2", "--connect-timeout", "15", "-o"])
+        .arg(&path)
+        .arg(&url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    hide_console(&mut cmd);
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&path);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("下载失败: {}", err.trim().chars().take(200).collect::<String>()));
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size < 1024 {
+        let _ = std::fs::remove_file(&path);
+        return Err("下载文件过小，疑似失败".to_string());
+    }
+    Ok(path.to_string_lossy().to_string())
+}

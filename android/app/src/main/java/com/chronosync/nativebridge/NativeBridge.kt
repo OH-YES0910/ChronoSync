@@ -67,6 +67,33 @@ class NativeBridge(private val context: Context) {
         }
     }
 
+    /** 用系统 DownloadManager 下载更新包到公共下载目录；成功返回空串，失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun downloadFile(url: String, name: String): String {
+        return try {
+            if (!url.startsWith("https://") && !url.startsWith("http://")) return "!仅支持 http/https 链接"
+            val safe = name.map { c ->
+                if (c.isLetterOrDigit() || c == '.' || c == '-' || c == '_') c else '_'
+            }.joinToString("")
+            if (safe.isEmpty()) return "!无效文件名"
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+            val req = android.app.DownloadManager.Request(android.net.Uri.parse(url)).apply {
+                setTitle("ChronoSync 更新包")
+                setDescription(safe)
+                setNotificationVisibility(
+                    android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setDestinationInExternalPublicDir(
+                    android.os.Environment.DIRECTORY_DOWNLOADS, safe)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(true)
+            }
+            dm.enqueue(req)
+            ""
+        } catch (e: Exception) {
+            "!downloadFile: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     // ===== 上传文件持久化（供原生导出读盘，契约同 Tauri）=====
 
     private fun uploadsDir(): File = File(context.cacheDir, "uploads").apply { mkdirs() }

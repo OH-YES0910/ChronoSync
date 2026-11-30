@@ -24,7 +24,8 @@ fn main() {
             export_video::list_storage,
             export_video::delete_storage,
             export_video::clear_storage,
-            export_video::open_external
+            export_video::open_external,
+            export_video::download_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChronoSync native window");
