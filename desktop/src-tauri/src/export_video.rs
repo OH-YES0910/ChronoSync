@@ -877,9 +877,12 @@ pub fn open_external(url: String) -> Result<(), String> {
 }
 
 
-/// 下载更新包到下载目录（原生 HTTP 下载，不经过 JS 大文件桥接）。
+/// 下载更新包到下载目录（原生流式下载，实时上报进度：cs://download-progress）。
+/// 返回保存路径；下载完成后由前端调用 install_update 触发安装。
 #[tauri::command]
-pub fn download_file(url: String, file_name: String) -> Result<String, String> {
+pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> Result<String, String> {
+    use std::io::Read as _;
+
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("仅支持 http/https 链接".to_string());
     }
@@ -889,23 +892,74 @@ pub fn download_file(url: String, file_name: String) -> Result<String, String> {
     if safe.is_empty() { return Err("无效的文件名".to_string()); }
     let dir = dirs::download_dir().ok_or_else(|| "无法获取下载目录".to_string())?;
     let path = dir.join(&safe);
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-L", "--fail", "--retry", "2", "--connect-timeout", "15", "-o"])
-        .arg(&path)
-        .arg(&url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    hide_console(&mut cmd);
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&path);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("下载失败: {}", err.trim().chars().take(200).collect::<String>()));
+
+    let resp = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(30))
+        .call()
+        .map_err(|e| format!("连接失败: {}", e))?;
+    let total: u64 = resp.header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&path).map_err(|e| format!("创建文件失败: {}", e))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("读取失败: {}", e))?;
+        if n == 0 { break; }
+        file.write_all(&buf[..n]).map_err(|e| format!("写入失败: {}", e))?;
+        downloaded += n as u64;
+        // 每 120ms 上报一次，避免刷爆事件通道
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+            let pct = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(100.0) as u32
+            } else { 0 };
+            let _ = app.emit("cs://download-progress", serde_json::json!({
+                "pct": pct,
+                "downloaded": downloaded,
+                "total": total
+            }));
+            last_emit = Instant::now();
+        }
     }
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    if size < 1024 {
+    file.flush().map_err(|e| format!("刷新失败: {}", e))?;
+    if downloaded < 1024 {
         let _ = std::fs::remove_file(&path);
         return Err("下载文件过小，疑似失败".to_string());
     }
+    // 发送 100% 完成事件
+    let _ = app.emit("cs://download-progress", serde_json::json!({
+        "pct": 100,
+        "downloaded": downloaded,
+        "total": total
+    }));
     Ok(path.to_string_lossy().to_string())
+}
+
+/// 退出应用（安装更新前调用，避免文件被占用）。
+#[tauri::command]
+pub fn exit_app() {
+    std::process::exit(0);
+}
+
+/// 安装更新包：Windows 上启动 NSIS 安装包（带静默/升级参数），立即返回让应用退出。
+#[tauri::command]
+pub fn install_update(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() { return Err("安装包不存在".to_string()); }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext != "exe" && ext != "apk" {
+        return Err("不支持的安装包类型".to_string());
+    }
+    let mut cmd = std::process::Command::new(p);
+    #[cfg(windows)]
+    {
+        // /SILENT 静默安装，/RESTARTAPPLICATIONS 避免重启其它程序
+        cmd.args(["/SILENT", "/RESTARTAPPLICATIONS"]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("启动安装失败: {}", e))
 }

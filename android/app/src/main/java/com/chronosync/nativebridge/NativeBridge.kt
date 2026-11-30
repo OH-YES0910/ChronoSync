@@ -67,30 +67,102 @@ class NativeBridge(private val context: Context) {
         }
     }
 
-    /** 用系统 DownloadManager 下载更新包到公共下载目录；成功返回空串，失败返回 "!" + 错误 */
+    /**
+     * 异步流式下载更新包，进度经 evaluateJavascript 回调 window.__onUpdateDownload：
+     * {"stage":"progress","pct":n,"downloaded":n,"total":n} / {"stage":"done","path":"..."} / {"stage":"error","error":"..."}
+     * 立即返回 true；文件存到缓存目录，安装由 installUpdate 触发。
+     */
     @JavascriptInterface
-    fun downloadFile(url: String, name: String): String {
-        return try {
-            if (!url.startsWith("https://") && !url.startsWith("http://")) return "!仅支持 http/https 链接"
-            val safe = name.map { c ->
-                if (c.isLetterOrDigit() || c == '.' || c == '-' || c == '_') c else '_'
-            }.joinToString("")
-            if (safe.isEmpty()) return "!无效文件名"
-            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
-            val req = android.app.DownloadManager.Request(android.net.Uri.parse(url)).apply {
-                setTitle("ChronoSync 更新包")
-                setDescription(safe)
-                setNotificationVisibility(
-                    android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(
-                    android.os.Environment.DIRECTORY_DOWNLOADS, safe)
-                setAllowedOverMetered(true)
-                setAllowedOverRoaming(true)
+    fun downloadUpdateAsync(url: String, name: String): Boolean {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload(${JSONObject().put("stage","error").put("error","仅支持 http/https 链接")})")
+            return false
+        }
+        val safe = name.map { c ->
+            if (c.isLetterOrDigit() || c == '.' || c == '-' || c == '_') c else '_'
+        }.joinToString("")
+        if (safe.isEmpty()) {
+            evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload(${JSONObject().put("stage","error").put("error","无效文件名")})")
+            return false
+        }
+        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+            try {
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 30000
+                conn.readTimeout = 30000
+                conn.instanceFollowRedirects = true
+                conn.connect()
+                if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
+                val total = conn.contentLength.toLong().coerceAtLeast(0)
+                val file = File(context.cacheDir, "update_$safe")
+                val buf = ByteArray(64 * 1024)
+                var downloaded = 0L
+                var lastEmit = 0L
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(file, false).use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit > 120) {
+                                val pct = if (total > 0) (downloaded * 100 / total).coerceAtMost(100).toInt() else 0
+                                val p = JSONObject().put("stage", "progress").put("pct", pct)
+                                    .put("downloaded", downloaded).put("total", total)
+                                evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload($p)")
+                                lastEmit = now
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                if (downloaded < 1024) throw IllegalStateException("下载文件过小")
+                val done = JSONObject().put("stage", "done").put("path", file.absolutePath)
+                evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload($done)")
+            } catch (e: Throwable) {
+                val err = JSONObject().put("stage", "error")
+                    .put("error", e.message ?: e.javaClass.simpleName)
+                evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload($err)")
             }
-            dm.enqueue(req)
-            ""
-        } catch (e: Exception) {
-            "!downloadFile: ${e.message ?: e.javaClass.simpleName}"
+        }
+        return true
+    }
+
+    /** 安装更新包：把缓存 APK 注册到 Downloads 并用系统安装器打开；成功返回 true */
+    @JavascriptInterface
+    fun installUpdate(path: String): Boolean {
+        return try {
+            val src = File(path)
+            if (!src.exists()) return false
+            var uri: android.net.Uri? = null
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, src.name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/ChronoSync")
+                }
+                val u = context.contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (u != null) {
+                    context.contentResolver.openOutputStream(u)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                    uri = u
+                }
+            }
+            if (uri == null) {
+                uri = androidx.core.content.FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", src)
+            }
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

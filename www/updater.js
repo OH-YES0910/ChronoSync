@@ -1,4 +1,5 @@
-// 客户端更新检查：读取 update.json，发现新版本弹窗展示更新日志并自动下载安装包
+// 客户端更新检查：读取 update.json，发现新版本弹窗展示更新日志；
+// 用户点「下载更新」后开始下载并实时显示进度，下载完成后点「安装」触发安装
 (function () {
   'use strict';
 
@@ -12,14 +13,13 @@
   const KEY_LAST_CHECK = 'csUpdateLastCheck';
   const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 每 6 小时最多自动检查一次
 
-  function isNative() {
-    return !!(window.__TAURI__ && window.__TAURI__.core) ||
-      !!(window.NativeBridge && typeof window.NativeBridge.version === 'function');
+  function isTauri() {
+    return !!(window.__TAURI__ && window.__TAURI__.core);
   }
-
   function isAndroid() {
     return !!(window.NativeBridge && typeof window.NativeBridge.version === 'function');
   }
+  function isNative() { return isTauri() || isAndroid(); }
 
   function parseVer(v) {
     return String(v || '').split(/[.\-]/).map(n => parseInt(n, 10) || 0);
@@ -50,21 +50,14 @@
   }
 
   // 取下载链接：优先 Gitee 地址，不存在则回退 GitHub 地址
-  function downloadUrl(info) {
+  function downloadUrl(info, useBackup) {
     const key = isAndroid() ? 'android' : 'windows';
     const files = info.files || {};
     const gitee = files.gitee && files.gitee[key];
+    const github = files.github && files.github[key];
+    if (useBackup) return github || '';
     if (gitee) return gitee;
-    const direct = files[key];
-    if (direct) return direct;
-    // 兼容旧结构：files.windows / files.android 本身是字符串，按平台取
-    return typeof direct === 'string' ? direct : '';
-  }
-
-  function backupUrl(info) {
-    const key = isAndroid() ? 'android' : 'windows';
-    const files = info.files || {};
-    return (files.github && files.github[key]) || '';
+    return github || (typeof files[key] === 'string' ? files[key] : '');
   }
 
   function fileNameFromUrl(url) {
@@ -78,33 +71,105 @@
     }
   }
 
-  // 应用内自动下载：桌面走 Tauri 原生 download_file，安卓走 bridge 下载，网页兜底 a[download]
-  async function downloadUpdate(info) {
-    const primary = downloadUrl(info);
-    const backup = backupUrl(info);
-    const name = fileNameFromUrl(primary || backup || '');
-    if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
-      for (const url of [primary, backup].filter(Boolean)) {
-        try {
-          const path = await window.__TAURI__.core.invoke('download_file', { url, fileName: name });
-          return { ok: true, path };
-        } catch (_) { /* 该源下载失败，尝试下一个 */ }
+  // 桌面：Tauri 原生流式下载，进度经 cs://download-progress 事件上报
+  function downloadDesktop(url, name, onProgress) {
+    return new Promise((resolve, reject) => {
+      let off = null;
+      const finish = (fn, val) => {
+        if (off && typeof off === 'function') off();
+        fn(val);
+      };
+      window.__TAURI__.core.invoke('download_file', { url, fileName: name })
+        .then(path => finish(resolve, path))
+        .catch(err => finish(reject, err));
+      // 监听进度事件（Tauri v2：listen 返回取消监听函数）
+      if (window.__TAURI__.event && typeof window.__TAURI__.event.listen === 'function') {
+        window.__TAURI__.event.listen('cs://download-progress', e => {
+          if (e && e.payload) onProgress(e.payload.pct || 0);
+        }).then(unlisten => { off = unlisten; }).catch(() => {});
       }
-      return { ok: false };
-    }
-    if (window.NativeBridge && typeof window.NativeBridge.downloadFile === 'function') {
-      for (const url of [primary, backup].filter(Boolean)) {
-        try {
-          const path = await window.NativeBridge.downloadFile(url, name);
-          if (path && String(path).charAt(0) !== '!') return { ok: true, path };
-        } catch (_) {}
+    });
+  }
+
+  // 安卓：bridge 异步流式下载，进度经 window.__onUpdateDownload 回调上报
+  function downloadAndroid(url, name, onProgress) {
+    return new Promise((resolve, reject) => {
+      const prev = window.__onUpdateDownload;
+      window.__onUpdateDownload = (p) => {
+        if (!p) return;
+        if (p.stage === 'progress') onProgress(p.pct || 0);
+        else if (p.stage === 'done') { window.__onUpdateDownload = prev; resolve(p.path); }
+        else if (p.stage === 'error') { window.__onUpdateDownload = prev; reject(p.error || '下载失败'); }
+      };
+      try {
+        const ok = window.NativeBridge.downloadUpdateAsync(url, name);
+        if (ok === false) {
+          window.__onUpdateDownload = prev;
+          reject('无法开始下载');
+        }
+      } catch (e) {
+        window.__onUpdateDownload = prev;
+        reject(String(e));
       }
-      return { ok: false };
+    });
+  }
+
+  // 网页兜底：用 fetch 读取流并显示进度，完成后交给浏览器保存为 Blob（无法静默安装）
+  async function downloadWeb(url, onProgress) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const total = Number(res.headers.get('Content-Length')) || 0;
+      const reader = res.body.getReader();
+      const chunks = [];
+      let downloaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        downloaded += value.length;
+        onProgress(total > 0 ? Math.min(100, Math.round(downloaded * 100 / total)) : 0);
+      }
+      const blob = new Blob(chunks);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fileNameFromUrl(url);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      return '';
+    } catch (_) {
+      window.open(url, '_blank', 'noopener');
+      return '';
     }
-    // 网页兜底：无法静默下载，退回点击链接
-    const url = primary || backup;
-    if (url) window.open(url, '_blank', 'noopener');
-    return { ok: !!url, path: '' };
+  }
+
+  // 下载安装包（优先 Gitee 源，失败回退 GitHub），返回本地路径
+  async function downloadUpdate(info, onProgress) {
+    const name = fileNameFromUrl(downloadUrl(info) || 'ChronoSync-update');
+    for (const useBackup of [false, true]) {
+      const url = downloadUrl(info, useBackup);
+      if (!url) continue;
+      try {
+        if (isTauri()) return await downloadDesktop(url, name, onProgress);
+        if (isAndroid()) return await downloadAndroid(url, name, onProgress);
+        return await downloadWeb(url, onProgress);
+      } catch (_) { /* 该源失败，尝试下一个源 */ }
+    }
+    throw new Error('所有下载源均失败');
+  }
+
+  // 安装：桌面走 Tauri install_update，安卓走 bridge installUpdate，网页无安装能力
+  async function installUpdate(path) {
+    if (isTauri()) {
+      await window.__TAURI__.core.invoke('install_update', { path });
+      return true;
+    }
+    if (isAndroid() && typeof window.NativeBridge.installUpdate === 'function') {
+      return !!window.NativeBridge.installUpdate(path);
+    }
+    return false;
   }
 
   function closeDialog() {
@@ -131,34 +196,73 @@
           <button type="button" class="cs-update-skip">跳过此版本</button>
           <button type="button" class="cs-update-ok">下载更新</button>
         </div>
+        <div class="cs-update-progress" style="display:none">
+          <div class="cs-update-bar"><div class="cs-update-bar-fill"></div></div>
+          <div class="cs-update-pct">准备下载…</div>
+        </div>
         <div class="cs-update-result" style="display:none"></div>
       </div>`;
     document.body.appendChild(overlay);
 
+    const btnLater = overlay.querySelector('.cs-update-later');
+    const btnSkip = overlay.querySelector('.cs-update-skip');
+    const btnOk = overlay.querySelector('.cs-update-ok');
+    const barWrap = overlay.querySelector('.cs-update-progress');
+    const barFill = overlay.querySelector('.cs-update-bar-fill');
+    const pctText = overlay.querySelector('.cs-update-pct');
+    const result = overlay.querySelector('.cs-update-result');
+
     overlay.querySelector('.cs-update-x').onclick = closeDialog;
-    overlay.querySelector('.cs-update-later').onclick = closeDialog;
-    overlay.querySelector('.cs-update-skip').onclick = () => {
+    btnLater.onclick = closeDialog;
+    btnSkip.onclick = () => {
       try { localStorage.setItem(KEY_SKIP, info.version); } catch (_) {}
       closeDialog();
     };
-    overlay.querySelector('.cs-update-ok').onclick = async () => {
-      const btn = overlay.querySelector('.cs-update-ok');
-      const result = overlay.querySelector('.cs-update-result');
-      btn.disabled = true;
-      btn.textContent = '正在下载…';
-      const r = await downloadUpdate(info);
-      if (r.ok) {
+
+    btnOk.onclick = async () => {
+      btnOk.disabled = true;
+      btnLater.disabled = true;
+      btnSkip.disabled = true;
+      btnOk.textContent = '正在下载…';
+      barWrap.style.display = 'block';
+      barFill.style.width = '0%';
+      pctText.textContent = '正在连接…';
+      try {
+        const path = await downloadUpdate(info, pct => {
+          barFill.style.width = pct + '%';
+          pctText.textContent = '正在下载 ' + pct + '%';
+        });
+        barFill.style.width = '100%';
+        pctText.textContent = '下载完成';
+        btnOk.textContent = '安装';
+        btnOk.classList.add('cs-update-install');
+        btnOk.disabled = false;
+        btnOk.onclick = async () => {
+          btnOk.disabled = true;
+          btnOk.textContent = '正在安装…';
+          const ok = await installUpdate(path || '');
+          if (ok) {
+            result.style.display = 'block';
+            result.textContent = '已启动安装，请按系统提示完成。';
+            // 桌面端启动安装后延迟退出，给安装进程留出启动时间
+            if (isTauri()) setTimeout(() => {
+              try { window.__TAURI__.core.invoke('exit_app'); } catch (_) {}
+            }, 800);
+          } else {
+            result.style.display = 'block';
+            result.textContent = isNative()
+              ? '无法自动安装，安装包已保存，请手动打开安装。'
+              : '浏览器环境无法自动安装，安装包已保存到下载目录。';
+            btnOk.disabled = false;
+            btnOk.textContent = '安装';
+          }
+        };
+      } catch (e) {
+        barWrap.style.display = 'none';
         result.style.display = 'block';
-        result.textContent = r.path
-          ? `下载完成，文件已保存到：${r.path}`
-          : '下载已开始，请查看系统下载通知或下载目录。';
-        btn.textContent = '已下载';
-        setTimeout(closeDialog, 4000);
-      } else {
-        result.style.display = 'block';
-        result.textContent = '下载失败，请检查网络后重试。';
-        btn.disabled = false;
-        btn.textContent = '重试下载';
+        result.textContent = '下载失败：' + escapeHtml(String(e && e.message || e)) + '，请检查网络后重试。';
+        btnOk.disabled = false;
+        btnOk.textContent = '重试下载';
       }
     };
     overlay.addEventListener('click', e => { if (e.target === overlay) closeDialog(); });
@@ -216,9 +320,14 @@
       .cs-update-actions{display:flex;gap:8px;padding:0 20px 12px;flex-wrap:wrap;}
       .cs-update-actions button{flex:1;min-width:88px;padding:10px 8px;border-radius:9px;border:1px solid #d8dbe4;background:#fff;color:#444;font-size:13px;cursor:pointer;}
       .cs-update-actions .cs-update-ok{flex:1.4;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-color:transparent;color:#fff;font-weight:600;}
+      .cs-update-actions .cs-update-install{background:linear-gradient(135deg,#16a34a,#22c55e);}
       .cs-update-actions button:disabled{opacity:.6;cursor:default;}
+      .cs-update-progress{margin:0 20px 16px;}
+      .cs-update-bar{height:8px;border-radius:6px;background:#e8eaf0;overflow:hidden;}
+      .cs-update-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width .15s ease-out;}
+      .cs-update-pct{margin-top:6px;font-size:12px;color:#888;}
       .cs-update-result{margin:0 20px 20px;padding:10px 12px;border-radius:9px;background:#eef7ef;color:#2a7a3a;font-size:12px;line-height:1.6;word-break:break-all;}
-      @media (prefers-color-scheme:dark){.cs-update-box{background:#1e1e22;color:#e8e8ec}.cs-update-log{background:#2a2a30}.cs-update-log-title{color:#aaa}.cs-update-actions button{background:#2a2a30;border-color:#3a3a42;color:#ddd}.cs-update-actions .cs-update-ok{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}.cs-update-result{background:#1d3a26;color:#8ee0a0}}
+      @media (prefers-color-scheme:dark){.cs-update-box{background:#1e1e22;color:#e8e8ec}.cs-update-log{background:#2a2a30}.cs-update-log-title{color:#aaa}.cs-update-actions button{background:#2a2a30;border-color:#3a3a42;color:#ddd}.cs-update-actions .cs-update-ok{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}.cs-update-bar{background:#333}.cs-update-result{background:#1d3a26;color:#8ee0a0}}
     `;
     document.head.appendChild(st);
   }
