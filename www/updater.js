@@ -79,7 +79,7 @@
         if (off && typeof off === 'function') off();
         fn(val);
       };
-      window.__TAURI__.core.invoke('download_file', { url, fileName: name })
+      window.__TAURI__.core.invoke('download_file', { url, fileName: name, file_name: name })
         .then(path => finish(resolve, path))
         .catch(err => finish(reject, err));
       // 监听进度事件（Tauri v2：listen 返回取消监听函数）
@@ -148,6 +148,7 @@
   // 下载安装包（优先 Gitee 源，失败回退 GitHub），返回本地路径
   async function downloadUpdate(info, onProgress) {
     const name = fileNameFromUrl(downloadUrl(info) || 'ChronoSync-update');
+    const errors = [];
     for (const useBackup of [false, true]) {
       const url = downloadUrl(info, useBackup);
       if (!url) continue;
@@ -155,9 +156,11 @@
         if (isTauri()) return await downloadDesktop(url, name, onProgress);
         if (isAndroid()) return await downloadAndroid(url, name, onProgress);
         return await downloadWeb(url, onProgress);
-      } catch (_) { /* 该源失败，尝试下一个源 */ }
+      } catch (e) {
+        errors.push(String(e && e.message || e));
+      }
     }
-    throw new Error('所有下载源均失败');
+    throw new Error('所有下载源均失败' + (errors.length ? '：' + errors.slice(0, 2).join('；') : ''));
   }
 
   // 安装：桌面走 Tauri install_update，安卓走 bridge installUpdate，网页无安装能力
