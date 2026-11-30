@@ -5,11 +5,6 @@ mod export_video;
 
 fn main() {
     tauri::Builder::default()
-        .setup(|_| {
-            // 清理 48 小时前的上传临时文件
-            export_video::cleanup_stale_uploads();
-            Ok(())
-        })
         .invoke_handler(tauri::generate_handler![
             export_video::persist_file_begin,
             export_video::persist_file_append,

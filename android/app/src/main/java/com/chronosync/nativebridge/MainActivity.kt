@@ -111,8 +111,6 @@ class MainActivity : Activity() {
         // 桥接契约：网页侧统一走 window.NativeBridge，iOS 将实现同名同签名接口
         val bridge = NativeBridge(this)
         webView.addJavascriptInterface(bridge, "NativeBridge")
-        // 启动时清理 48 小时前的上传临时文件（对齐桌面 cleanup_stale_uploads）
-        bridge.cleanupStaleUploads()
         // 原生任务结果回注 JS（OCR 结果 / 导出进度与完成事件）
         bridge.evaluator = { js ->
             runOnUiThread { webView.evaluateJavascript(js, null) }

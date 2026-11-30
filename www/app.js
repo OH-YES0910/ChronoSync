@@ -122,9 +122,9 @@ async function csClearStorage() {
   return parseInt(raw, 10) || 0;
 }
 
-const CS_STORAGE_GROUP_LABEL = { uploads: '上传', speedFrames: '速度帧' };
+const CS_STORAGE_GROUP_LABEL = { uploads: '上传文件', speedFrames: '速度帧' };
 
-/** 渲染历史记录管理面板（主页下方；无缓存时显示占位说明） */
+/** 渲染历史记录面板（主页下方；长按记录删除单条，底部可清除全部） */
 async function renderStoragePanel() {
   const row = document.getElementById('storagePanel');
   const body = document.getElementById('storageBody');
@@ -150,28 +150,71 @@ async function renderStoragePanel() {
     groups[it.group].size += it.size || 0;
   }
   summary.innerHTML = items.length === 0
-    ? `${icon('check')} 暂无缓存文件（上传缓存会在 48 小时后自动清理）`
-    : `共 <strong>${items.length}</strong> 个文件 · 合计 <strong>${csFmtSize(total)}</strong>` +
-      Object.entries(groups).map(([g, v]) => `<br><small>${CS_STORAGE_GROUP_LABEL[g] || g}：${v.count} 个 · ${csFmtSize(v.size)}</small>`).join('');
+    ? `${icon('check')} 暂无历史记录`
+    : `共 <strong>${items.length}</strong> 条 · 合计 <strong>${csFmtSize(total)}</strong>` +
+      Object.entries(groups).map(([g, v]) => `<br><small>${CS_STORAGE_GROUP_LABEL[g] || g}：${v.count} 条 · ${csFmtSize(v.size)}</small>`).join('') +
+      `<br><small class="storage-hint">长按记录可删除单条</small>`;
 
-  body.innerHTML = items.length === 0 ? '' : items.map(it => {
+  body.innerHTML = items.length === 0 ? '' : items.map((it, i) => {
     const label = CS_STORAGE_GROUP_LABEL[it.group] || it.group;
     // 文件名带 13 位时间戳前缀（落盘去重用），显示时剥掉便于辨认；完整名与路径保留在 title
     const displayName = String(it.name).replace(/^\d{10,}_/, '');
-    return `<span class="storage-item" title="${escapeHTML(it.name)}&#10;${escapeHTML(it.path)}">
+    return `<span class="storage-item" data-idx="${i}" title="${escapeHTML(it.name)}&#10;${escapeHTML(it.path)}">
       <span class="storage-item-main">
         <span class="storage-item-name">${escapeHTML(displayName)}</span>
         <span class="storage-item-meta">${label} · ${csFmtSize(it.size)} · ${csRelativeTime(it.modifiedMs)}</span>
       </span>
-      <button type="button" class="storage-item-del" onclick="csDeleteStorageEntry('${escapeHTML(it.path)}')" aria-label="删除 ${escapeHTML(it.name)}">${icon('x')}</button>
     </span>`;
   }).join('');
+
+  // 长按（触摸/鼠标按住 600ms）或右键删除单条；滚动列表（移动超过阈值）不触发
+  if (items.length) {
+    Array.from(body.querySelectorAll('.storage-item')).forEach(el => {
+      const idx = Number(el.dataset.idx);
+      const it = items[idx];
+      if (!it) return;
+      let timer = null;
+      let startX = 0, startY = 0;
+      const clear = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        el.classList.remove('pressing');
+      };
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        startX = e.clientX || 0;
+        startY = e.clientY || 0;
+        el.classList.add('pressing');
+        timer = setTimeout(() => {
+          timer = null;
+          el.classList.remove('pressing');
+          csDeleteStorageEntry(it.path, it.name);
+        }, 600);
+      });
+      // 手指/指针移动超过 10px 视为滚动，取消长按
+      el.addEventListener('pointermove', (e) => {
+        if (!timer) return;
+        const dx = Math.abs((e.clientX || 0) - startX);
+        const dy = Math.abs((e.clientY || 0) - startY);
+        if (dx > 10 || dy > 10) clear();
+      });
+      el.addEventListener('pointerup', clear);
+      el.addEventListener('pointerleave', clear);
+      el.addEventListener('pointercancel', clear);
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        clear();
+        csDeleteStorageEntry(it.path, it.name);
+      });
+    });
+  }
 
   const clearBtn = document.getElementById('storageClearBtn');
   if (clearBtn) clearBtn.disabled = items.length === 0;
 }
 
-async function csDeleteStorageEntry(path) {
+async function csDeleteStorageEntry(path, name) {
+  const ok = await showConfirm('删除这条历史记录？', `将删除「${String(name || '').replace(/^\d{10,}_/, '')}」。此操作不可恢复。`);
+  if (!ok) return;
   try {
     await csDeleteStorage(path);
     await renderStoragePanel();
@@ -181,14 +224,14 @@ async function csDeleteStorageEntry(path) {
 }
 
 async function csClearStorageAll() {
-  const ok = await showConfirm('清空全部缓存？', '将删除所有上传缓存与速度帧缓存文件，释放磁盘空间。此操作不可恢复。');
+  const ok = await showConfirm('清除全部历史记录？', '将删除所有历史记录文件。此操作不可恢复。');
   if (!ok) return;
   try {
     const freed = await csClearStorage();
     await renderStoragePanel();
-    showAlert('已清空', `已释放 ${csFmtSize(freed)} 磁盘空间`, 'check');
+    showAlert('已清除', `已释放 ${csFmtSize(freed)} 磁盘空间`, 'check');
   } catch (e) {
-    showAlert('清空失败', String(e.message || e), 'x-circle');
+    showAlert('清除失败', String(e.message || e), 'x-circle');
   }
 }
 

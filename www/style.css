@@ -3342,22 +3342,35 @@ tr.corrected .ocr-value { color: #888; text-decoration: line-through; }
   .storage-list { grid-template-columns: 1fr; }
 }
 
-/* 胶囊 chip 样式，与原「最近使用」recent-chip 同款 */
+/* 胶囊 chip 样式；长按（触摸或鼠标按住）删除单条 */
 .storage-item {
   display: flex;
   align-items: center;
   gap: 0.6em;
-  padding: 0.45rem 0.5rem 0.45rem 0.8rem;
+  padding: 0.45rem 0.8rem;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text);
   font-size: 0.82rem;
   min-width: 0;
-  transition: border-color var(--ui-duration) var(--ease-out);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  transition: border-color var(--ui-duration) var(--ease-out), background var(--ui-duration) var(--ease-out), transform .12s var(--ease-out);
 }
 
 .storage-item:hover { border-color: rgba(99, 102, 241, 0.35); }
+
+/* 长按进行中：轻微下沉+高亮，提示即将触发删除 */
+.storage-item.pressing {
+  border-color: var(--accent);
+  background: rgba(99, 102, 241, 0.08);
+  transform: scale(0.985);
+}
+
+.storage-hint { opacity: 0.7; }
 
 .storage-item-main {
   flex: 1;

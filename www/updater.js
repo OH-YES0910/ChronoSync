@@ -8,7 +8,7 @@
     'https://gitee.com/harry09217891/ChronoSync/raw/main/www/update.json',
     'https://oh-yes0910.github.io/ChronoSync/update.json'
   ];
-  const CURRENT_VERSION = '2.0.1';
+  const CURRENT_VERSION = '2.0.1'; // 兜底版本号（网页端使用）
   const KEY_SKIP = 'csUpdateSkipVersion';
   const KEY_LAST_CHECK = 'csUpdateLastCheck';
   const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 每 6 小时最多自动检查一次
@@ -20,6 +20,33 @@
     return !!(window.NativeBridge && typeof window.NativeBridge.version === 'function');
   }
   function isNative() { return isTauri() || isAndroid(); }
+
+  // 运行时真实版本：安卓读 APK versionName，桌面读应用版本，网页用兜底常量
+  let runtimeVersion = null;
+  function detectVersion() {
+    if (runtimeVersion) return Promise.resolve(runtimeVersion);
+    if (isAndroid() && typeof window.NativeBridge.appVersionName === 'function') {
+      try {
+        const v = window.NativeBridge.appVersionName();
+        if (v) { runtimeVersion = String(v); return Promise.resolve(runtimeVersion); }
+      } catch (_) {}
+    }
+    if (isTauri() && window.__TAURI__.app && typeof window.__TAURI__.app.getVersion === 'function') {
+      return window.__TAURI__.app.getVersion()
+        .then(v => { runtimeVersion = String(v || CURRENT_VERSION); return runtimeVersion; })
+        .catch(() => { runtimeVersion = CURRENT_VERSION; return runtimeVersion; });
+    }
+    runtimeVersion = CURRENT_VERSION;
+    return Promise.resolve(runtimeVersion);
+  }
+
+  // 把首页版本标签更新成真实版本号（保留“检查更新”提示）
+  function syncVersionTag() {
+    detectVersion().then(v => {
+      const tag = document.getElementById('csVersionTag');
+      if (tag) tag.textContent = 'v' + v + ' · 检查更新';
+    }).catch(() => {});
+  }
 
   function parseVer(v) {
     return String(v || '').split(/[.\-]/).map(n => parseInt(n, 10) || 0);
@@ -202,7 +229,7 @@
     if (m) m.remove();
   }
 
-  function showDialog(info) {
+  function showDialog(info, curVer) {
     if (document.getElementById('csUpdateModal')) return;
     const overlay = document.createElement('div');
     overlay.id = 'csUpdateModal';
@@ -214,7 +241,7 @@
           <strong>发现新版本 v${escapeHtml(info.version)}</strong>
           <button type="button" class="cs-update-x" aria-label="关闭">×</button>
         </div>
-        <div class="cs-update-meta">当前版本 v${CURRENT_VERSION} · ${escapeHtml(info.date || '')}</div>
+        <div class="cs-update-meta">当前版本 v${escapeHtml(curVer || CURRENT_VERSION)} · ${escapeHtml(info.date || '')}</div>
         <div class="cs-update-log"><div class="cs-update-log-title">更新内容</div><ul>${changelog || '<li>暂无说明</li>'}</ul></div>
         <div class="cs-update-actions">
           <button type="button" class="cs-update-later">稍后再说</button>
@@ -320,14 +347,14 @@
         if (now - last < CHECK_INTERVAL) return;
       } catch (_) {}
     }
-    const info = await fetchManifest();
+    const [info, curVer] = await Promise.all([fetchManifest(), detectVersion()]);
     // 只有成功拿到清单才记录检查时间：启动早期网络/bridge 未就绪时失败不占用 6 小时窗口
     if (!info) return false;
     try { localStorage.setItem(KEY_LAST_CHECK, String(now)); } catch (_) {}
-    if (versionCodeNewer(info) || newer(info.version, CURRENT_VERSION)) {
+    if (versionCodeNewer(info) || newer(info.version, curVer)) {
       let skip = null;
       try { skip = localStorage.getItem(KEY_SKIP); } catch (_) {}
-      if (skip !== info.version) showDialog(info);
+      if (skip !== info.version) showDialog(info, curVer);
     }
     return true;
   }
@@ -388,6 +415,7 @@
   injectStyle();
   // 启动后自动检查（延迟给原生 bridge 注入留时间），失败自动退避重试
   function scheduleAutoCheck() {
+    syncVersionTag();
     setTimeout(() => autoCheck(0), 3000);
   }
   if (document.readyState === 'loading') {

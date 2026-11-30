@@ -74,21 +74,6 @@ fn uploads_dir() -> PathBuf {
     dir
 }
 
-pub fn cleanup_stale_uploads() {
-    let dir = uploads_dir();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
-        for e in entries.flatten() {
-            if let Ok(meta) = e.metadata() {
-                let modified = meta.modified().unwrap_or(std::time::SystemTime::now());
-                if modified < cutoff {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-    }
-}
-
 #[tauri::command]
 pub fn persist_file_begin(file_name: String) -> Result<String, String> {
     let safe: String = file_name

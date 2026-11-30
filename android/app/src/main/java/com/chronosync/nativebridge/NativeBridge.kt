@@ -53,6 +53,14 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun appVersionCode(): Int = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
 
+    /** 当前应用 versionName（真实版本号，供首页标签显示） */
+    @JavascriptInterface
+    fun appVersionName(): String = try {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+    } catch (_: Exception) {
+        ""
+    }
+
     /** 原生 HTTP GET（异步），绕过 WebView 的 CORS 限制；结果经回调 window.__onHttpGet 返回 */
     @JavascriptInterface
     fun httpGetAsync(url: String, callbackId: String) {
@@ -192,20 +200,6 @@ class NativeBridge(private val context: Context) {
     // ===== 上传文件持久化（供原生导出读盘，契约同 Tauri）=====
 
     private fun uploadsDir(): File = File(context.cacheDir, "uploads").apply { mkdirs() }
-
-    /**
-     * 清理 48 小时前的上传临时文件（对齐桌面 cleanup_stale_uploads），
-     * 由 MainActivity 启动时调用，防止 cacheDir/uploads 只增不减。
-     */
-    fun cleanupStaleUploads() {
-        try {
-            val cutoff = System.currentTimeMillis() - 48 * 3600 * 1000L
-            uploadsDir().listFiles()?.forEach { f ->
-                if (f.lastModified() < cutoff) f.delete()
-            }
-        } catch (_: Exception) {
-        }
-    }
 
     /** 成功返回文件路径；失败返回 "!" + 错误信息（JS 侧据此判断） */
     @JavascriptInterface
