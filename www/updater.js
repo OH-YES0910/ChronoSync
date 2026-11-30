@@ -320,14 +320,30 @@
         if (now - last < CHECK_INTERVAL) return;
       } catch (_) {}
     }
-    try { localStorage.setItem(KEY_LAST_CHECK, String(now)); } catch (_) {}
     const info = await fetchManifest();
-    if (!info) return;
+    // 只有成功拿到清单才记录检查时间：启动早期网络/bridge 未就绪时失败不占用 6 小时窗口
+    if (!info) return false;
+    try { localStorage.setItem(KEY_LAST_CHECK, String(now)); } catch (_) {}
     if (versionCodeNewer(info) || newer(info.version, CURRENT_VERSION)) {
       let skip = null;
       try { skip = localStorage.getItem(KEY_SKIP); } catch (_) {}
       if (skip !== info.version) showDialog(info);
     }
+    return true;
+  }
+
+  // 启动自动检查：失败（网络/bridge 未就绪）按退避重试，保证首次启动也能弹更新
+  function autoCheck(attempt) {
+    check(false).then(ok => {
+      if (ok) return;
+      if (attempt >= 4) return;
+      const delay = [5000, 10000, 30000, 60000][attempt] || 60000;
+      setTimeout(() => autoCheck(attempt + 1), delay);
+    }).catch(() => {
+      if (attempt >= 4) return;
+      const delay = [5000, 10000, 30000, 60000][attempt] || 60000;
+      setTimeout(() => autoCheck(attempt + 1), delay);
+    });
   }
 
   // 安卓用 versionCode 判断更可靠；桌面端用版本字符串
@@ -370,8 +386,14 @@
   }
 
   injectStyle();
-  // 页面加载 8 秒后自动检查（不阻塞首屏，给原生 bridge 留足注入时间）
-  window.addEventListener('DOMContentLoaded', () => {
-  });
+  // 启动后自动检查（延迟给原生 bridge 注入留时间），失败自动退避重试
+  function scheduleAutoCheck() {
+    setTimeout(() => autoCheck(0), 3000);
+  }
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', scheduleAutoCheck);
+  } else {
+    scheduleAutoCheck();
+  }
   window.csCheckUpdate = () => check(true);
 })();

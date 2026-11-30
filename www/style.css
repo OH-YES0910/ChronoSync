@@ -162,7 +162,7 @@ body {
   background-clip: text;
 }
 
-/* 标题旁的小字版本标签 */
+/* 标题旁的小字版本标签（可点击检查更新） */
 .version-tag {
   display: inline-block;
   margin-left: 0.5rem;
@@ -176,6 +176,15 @@ body {
   padding: 0.1rem 0.55rem;
   vertical-align: super;
   -webkit-text-fill-color: var(--text-muted); /* 覆盖 h1 渐变文字的透明色 */
+  cursor: pointer;
+  user-select: none;
+  transition: color .15s, border-color .15s, background .15s;
+}
+.version-tag:hover,
+.version-tag:active {
+  color: var(--accent);
+  border-color: var(--accent);
+  -webkit-text-fill-color: var(--accent);
 }
 
 .home-subtitle {
