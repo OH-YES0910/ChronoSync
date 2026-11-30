@@ -53,6 +53,25 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun appVersionCode(): Int = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
 
+    /** 原生 HTTP GET（同步），绕过 WebView 的 CORS 限制；成功返回响应文本，失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun httpGet(url: String): String {
+        return try {
+            if (!url.startsWith("https://") && !url.startsWith("http://")) return "!仅支持 http/https"
+            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 15000
+            conn.instanceFollowRedirects = true
+            conn.requestMethod = "GET"
+            if (conn.responseCode !in 200..299) return "!HTTP ${conn.responseCode}"
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.disconnect()
+            text
+        } catch (e: Exception) {
+            "!httpGet: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     /** 用系统浏览器打开外部链接（更新下载等） */
     @JavascriptInterface
     fun openUrl(url: String): Boolean {

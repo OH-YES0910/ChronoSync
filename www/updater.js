@@ -36,13 +36,25 @@
     return false;
   }
 
+  // 读取单个清单地址：安卓优先走原生 HTTP（绕过 WebView 的 CORS 限制），其它端用 fetch
+  async function fetchOne(url) {
+    if (isAndroid() && typeof window.NativeBridge.httpGet === 'function') {
+      const text = window.NativeBridge.httpGet(url);
+      if (typeof text === 'string' && text && text.charAt(0) !== '!') {
+        return JSON.parse(text);
+      }
+      return null;
+    }
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) return null;
+    return await res.json();
+  }
+
   // 清单源逐个尝试：Gitee 优先，失败回退 GitHub
   async function fetchManifest() {
     for (const url of UPDATE_URLS) {
       try {
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) continue;
-        const info = await res.json();
+        const info = await fetchOne(url);
         if (info && info.version) return info;
       } catch (_) { /* 该源不可用，继续下一个 */ }
     }
