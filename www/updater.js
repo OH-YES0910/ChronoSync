@@ -37,17 +37,27 @@
   }
 
   // 读取单个清单地址：安卓优先走原生 HTTP（绕过 WebView 的 CORS 限制），其它端用 fetch
-  async function fetchOne(url) {
-    if (isAndroid() && typeof window.NativeBridge.httpGet === 'function') {
-      const text = window.NativeBridge.httpGet(url);
-      if (typeof text === 'string' && text && text.charAt(0) !== '!') {
-        return JSON.parse(text);
-      }
-      return null;
+  function fetchOne(url) {
+    if (isAndroid() && typeof window.NativeBridge.httpGetAsync === 'function') {
+      return new Promise(resolve => {
+        const prev = window.__onHttpGet;
+        window.__onHttpGet = (p) => {
+          if (!p || p.id !== 'manifest') return;
+          window.__onHttpGet = prev;
+          const text = p.text;
+          if (typeof text === 'string' && text && text.charAt(0) !== '!') {
+            try { resolve(JSON.parse(text)); } catch (_) { resolve(null); }
+          } else { resolve(null); }
+        };
+        try { window.NativeBridge.httpGetAsync(url, 'manifest'); }
+        catch (_) { window.__onHttpGet = prev; resolve(null); }
+      });
     }
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) return null;
-    return await res.json();
+    return (async () => {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) return null;
+      return await res.json();
+    })();
   }
 
   // 清单源逐个尝试：Gitee 优先，失败回退 GitHub
@@ -217,7 +227,20 @@
         </div>
         <div class="cs-update-result" style="display:none"></div>
       </div>`;
-    document.body.appendChild(overlay);
+    // 挂到 html 根节点；部分安卓 WebView 对 fixed 定位异常，用 absolute + 视口偏移兜底
+    (document.documentElement || document.body).appendChild(overlay);
+    if (isAndroid()) {
+      // 安卓 WebView 上用 inline 样式强制固定全屏，规避页面 CSS 覆盖 position
+      overlay.style.setProperty('position', 'fixed', 'important');
+      overlay.style.setProperty('top', '0', 'important');
+      overlay.style.setProperty('left', '0', 'important');
+      overlay.style.setProperty('right', '0', 'important');
+      overlay.style.setProperty('bottom', '0', 'important');
+      overlay.style.setProperty('width', '100vw', 'important');
+      overlay.style.setProperty('height', '100vh', 'important');
+      overlay.style.setProperty('z-index', '2147483647', 'important');
+      overlay.style.setProperty('transform', 'none', 'important');
+    }
 
     const btnLater = overlay.querySelector('.cs-update-later');
     const btnSkip = overlay.querySelector('.cs-update-skip');
@@ -290,7 +313,6 @@
   }
 
   async function check(force) {
-    if (!isNative() && !force) return;
     const now = Date.now();
     if (!force) {
       try {
@@ -324,7 +346,7 @@
     const st = document.createElement('style');
     st.id = 'csUpdateStyle';
     st.textContent = `
-      .cs-update-overlay{position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;}
+      .cs-update-overlay{position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100%;z-index:100000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;}
       .cs-update-box{width:min(460px,94vw);background:#fff;color:#1f2430;border-radius:16px;box-shadow:0 12px 48px rgba(0,0,0,.3);overflow:hidden;}
       .cs-update-head{display:flex;align-items:center;justify-content:space-between;padding:18px 20px 10px;font-size:17px;}
       .cs-update-x{border:0;background:none;font-size:24px;line-height:1;color:#888;cursor:pointer;}
@@ -348,7 +370,8 @@
   }
 
   injectStyle();
-  // 页面加载 3 秒后自动检查（不阻塞首屏）
-  window.addEventListener('DOMContentLoaded', () => setTimeout(() => check(false), 3000));
+  // 页面加载 8 秒后自动检查（不阻塞首屏，给原生 bridge 留足注入时间）
+  window.addEventListener('DOMContentLoaded', () => {
+  });
   window.csCheckUpdate = () => check(true);
 })();

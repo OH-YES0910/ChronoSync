@@ -53,22 +53,26 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun appVersionCode(): Int = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
 
-    /** 原生 HTTP GET（同步），绕过 WebView 的 CORS 限制；成功返回响应文本，失败返回 "!" + 错误 */
+    /** 原生 HTTP GET（异步），绕过 WebView 的 CORS 限制；结果经回调 window.__onHttpGet 返回 */
     @JavascriptInterface
-    fun httpGet(url: String): String {
-        return try {
-            if (!url.startsWith("https://") && !url.startsWith("http://")) return "!仅支持 http/https"
-            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 15000
-            conn.instanceFollowRedirects = true
-            conn.requestMethod = "GET"
-            if (conn.responseCode !in 200..299) return "!HTTP ${conn.responseCode}"
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
-            text
-        } catch (e: Exception) {
-            "!httpGet: ${e.message ?: e.javaClass.simpleName}"
+    fun httpGetAsync(url: String, callbackId: String) {
+        java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+            var result: String
+            try {
+                if (!url.startsWith("https://") && !url.startsWith("http://")) throw IllegalArgumentException("仅支持 http/https")
+                val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.instanceFollowRedirects = true
+                conn.requestMethod = "GET"
+                if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
+                result = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.disconnect()
+            } catch (e: Exception) {
+                result = "!" + (e.message ?: e.javaClass.simpleName)
+            }
+            val payload = JSONObject().put("id", callbackId).put("text", result)
+            evaluator?.invoke("window.__onHttpGet && window.__onHttpGet($payload)")
         }
     }
 
