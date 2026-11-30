@@ -8,7 +8,7 @@
     'https://gitee.com/harry09217891/ChronoSync/raw/main/www/update.json',
     'https://oh-yes0910.github.io/ChronoSync/update.json'
   ];
-  const CURRENT_VERSION = '2.0.0';
+  const CURRENT_VERSION = '2.0.1';
   const KEY_SKIP = 'csUpdateSkipVersion';
   const KEY_LAST_CHECK = 'csUpdateLastCheck';
   const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 每 6 小时最多自动检查一次
@@ -319,15 +319,15 @@
       .cs-update-log ul{margin:0;padding-left:18px;font-size:13px;line-height:1.8;}
       .cs-update-actions{display:flex;gap:8px;padding:0 20px 12px;flex-wrap:wrap;}
       .cs-update-actions button{flex:1;min-width:88px;padding:10px 8px;border-radius:9px;border:1px solid #d8dbe4;background:#fff;color:#444;font-size:13px;cursor:pointer;}
-      .cs-update-actions .cs-update-ok{flex:1.4;background:linear-gradient(135deg,#6366f1,#8b5cf6);border-color:transparent;color:#fff;font-weight:600;}
-      .cs-update-actions .cs-update-install{background:linear-gradient(135deg,#16a34a,#22c55e);}
+      .cs-update-actions .cs-update-ok{flex:1.4;background:linear-gradient(135deg,#2f3e5c,#1f2a44);border-color:transparent;color:#fff;font-weight:600;}
+      .cs-update-actions .cs-update-install{background:linear-gradient(135deg,#1f6b53,#164934);}
       .cs-update-actions button:disabled{opacity:.6;cursor:default;}
       .cs-update-progress{margin:0 20px 16px;}
       .cs-update-bar{height:8px;border-radius:6px;background:#e8eaf0;overflow:hidden;}
-      .cs-update-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width .15s ease-out;}
+      .cs-update-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#2f3e5c,#4a5f86);transition:width .15s ease-out;}
       .cs-update-pct{margin-top:6px;font-size:12px;color:#888;}
-      .cs-update-result{margin:0 20px 20px;padding:10px 12px;border-radius:9px;background:#eef7ef;color:#2a7a3a;font-size:12px;line-height:1.6;word-break:break-all;}
-      @media (prefers-color-scheme:dark){.cs-update-box{background:#1e1e22;color:#e8e8ec}.cs-update-log{background:#2a2a30}.cs-update-log-title{color:#aaa}.cs-update-actions button{background:#2a2a30;border-color:#3a3a42;color:#ddd}.cs-update-actions .cs-update-ok{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff}.cs-update-bar{background:#333}.cs-update-result{background:#1d3a26;color:#8ee0a0}}
+      .cs-update-result{margin:0 20px 20px;padding:10px 12px;border-radius:9px;background:#eef4f1;color:#1f6b53;font-size:12px;line-height:1.6;word-break:break-all;}
+      @media (prefers-color-scheme:dark){.cs-update-box{background:#1e1e22;color:#e8e8ec}.cs-update-log{background:#2a2a30}.cs-update-log-title{color:#aaa}.cs-update-actions button{background:#2a2a30;border-color:#3a3a42;color:#ddd}.cs-update-actions .cs-update-ok{background:linear-gradient(135deg,#3b4d6e,#1f2a44);color:#fff}.cs-update-install{background:linear-gradient(135deg,#1f6b53,#164934)}.cs-update-bar{background:#333}.cs-update-result{background:#16302a;color:#7fd1ac}}
     `;
     document.head.appendChild(st);
   }
