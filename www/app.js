@@ -2800,13 +2800,38 @@ const OCR = {
 async function ocrInit() {
   if (OCR.ready) return true;
   try {
-    const ok = await ssOcrPPInit();
-    OCR.ready = ok;
-    return ok;
+    const ok = await ssOcrPPInit(false);
+    if (ok) { OCR.ready = true; return true; }
   } catch (e) {
-    console.warn('[OCR] PP-OCR 初始化失败:', e);
-    return false;
+    console.warn('[OCR] PP-OCR 首次初始化失败:', e && e.message || e);
+    OCR.firstError = e && e.message || String(e);
   }
+  // 降级重试：最保守配置（WASM 单线程 + 主线程单实例），救活 GPU/多线程不兼容的设备
+  if (!OCR.conservativeTried) {
+    OCR.conservativeTried = true;
+    try {
+      console.log('[OCR] 尝试保守配置重试（wasm 单线程）…');
+      const ok2 = await ssOcrPPInit(true);
+      OCR.ready = !!ok2;
+      if (ok2) OCR.firstError = null;
+      return !!ok2;
+    } catch (e2) {
+      console.warn('[OCR] 保守配置重试仍失败:', e2 && e2.message || e2);
+      OCR.firstError = e2 && e2.message || String(e2);
+    }
+  }
+  OCR.ready = false;
+  return false;
+}
+
+/** OCR 初始化失败时抛出带完整诊断的错误（含运行环境与可能原因） */
+async function ocrInitOrThrow() {
+  const ok = await ocrInit();
+  if (ok) return;
+  const reason = ssPPOCR.initError || OCR.firstError || '未知原因';
+  const err = new Error(ssOcrInitErrorText({ message: reason }));
+  err.ocrInit = true;
+  throw err;
 }
 
 // 包装 PP-OCR predict（走串行队列），返回 { data: { text, confidence } }
@@ -2908,11 +2933,12 @@ async function extractFrames(videoId, onFrameDone) {
     return;
   }
   
-  // 先初始化OCR Worker
+  // 先初始化OCR Worker；失败时抛出带运行环境诊断的错误，让用户能看到真实原因
   const ok = await ocrInit();
   if (!ok) {
-    console.warn('[extractFrames] OCR初始化失败');
-    return;
+    const reason = ssPPOCR.initError || OCR.firstError || '未知原因';
+    console.warn('[extractFrames] OCR初始化失败:', reason);
+    throw new Error(ssOcrInitErrorText({ message: reason }));
   }
   
   const video = document.createElement('video');
@@ -4099,8 +4125,7 @@ function ssWaitDecodedFrame(video) {
 // 片段扫描：进度条从 startPct 单调递增到 endPct（跨视频、跨阶段不后退）
 // progressFn: (pct, label) => void  可选，外部单调递增更新器
 async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn) {
-  const ok = await ocrInit();
-  if (!ok) throw new Error('OCR初始化失败');
+  await ocrInitOrThrow();
 
   // 创建 AbortController 用于中断扫描
   const ac = new AbortController();
@@ -4840,8 +4865,7 @@ function ssGetCachedVideo(v) {
 // ===== 全量速度扫描（逐帧提取 timer + speed，用于生成速度曲线）=====
 // 进度从 startPct 单调递增到 endPct（跨视频不后退）
 async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
-  const ok = await ocrInit();
-  if (!ok) throw new Error('OCR初始化失败');
+  await ocrInitOrThrow();
 
   const ac = new AbortController();
   ssState.scanAbortController = ac;
@@ -7908,7 +7932,8 @@ function ssSpawnOcrWorker(options) {
 }
 
 // 延迟初始化 PP-OCR（首次使用才加载）
-async function ssOcrPPInit() {
+// conservative=true：最保守配置（WASM 单线程 + 主线程单实例），用于首次失败后的降级重试
+async function ssOcrPPInit(conservative) {
   if (ssPPOCR.ready) return true;
   if (ssPPOCR.initPromise) return ssPPOCR.initPromise;
       ssPPOCR.initPromise = (async () => {
@@ -7921,16 +7946,16 @@ async function ssOcrPPInit() {
             textRecognitionModelName: 'PP-OCRv5_mobile_rec',
             textRecognitionModelAsset: { url: './ocr/models/PP-OCRv5_mobile_rec_onnx_infer.tar' },
             // backend 'auto'：支持 WebGPU 的环境（桌面 WebView2 等）自动启用 GPU 推理，
-            // 会话创建失败或不可用时库内部自动回退 wasm
-            ortOptions: {
-              backend: 'auto',
-              wasmPaths: '/',
-            },
+            // 会话创建失败或不可用时库内部自动回退 wasm；
+            // 保守模式强制 wasm + 单线程，规避 GPU/多线程在部分设备上的兼容问题
+            ortOptions: conservative
+              ? { backend: 'wasm', wasmPaths: '/', numThreads: 1 }
+              : { backend: 'auto', wasmPaths: '/' },
           };
           ssPPOCR.lastOptions = options; // 保存供 worker 重建 / wasm 降级时复用
 
       // 优先 Worker 池：OCR 不占主线程，多实例真并行（速度曲线扫描的大头）
-      if (typeof Worker === 'function') {
+      if (!conservative && typeof Worker === 'function') {
         try {
           const n = ssOcrWorkerCount();
           const handles = [];
@@ -7940,22 +7965,74 @@ async function ssOcrPPInit() {
           OCR_CONCURRENCY = n;
           console.log(`[PP-OCR] Worker 池就绪：${n} 实例并行（backend=auto）`);
         } catch (e) {
-          console.warn('[PP-OCR] Worker 池初始化失败，回退主线程单实例:', e && e.message || e);
+          console.warn('[PP-OCR] Worker 池初始化失败:', e && e.message || e);
           for (const h of ssPPOCR.workers) { try { h.w.terminate(); } catch (_) {} }
           ssPPOCR.workers = [];
+          // 池失败常见原因：多实例并发占内存/解码器。降级为单 Worker 重试，成功率更高
+          if (ssOcrWorkerCount() > 1) {
+            try {
+              console.log('[PP-OCR] 降级为单 Worker 重试…');
+              const h = await ssSpawnOcrWorker(options);
+              ssPPOCR.workers = [h];
+              ssPPOCR.mode = 'worker';
+              OCR_CONCURRENCY = 1;
+              console.log('[PP-OCR] 单 Worker 就绪（Worker 池不可用）');
+            } catch (e2) {
+              console.warn('[PP-OCR] 单 Worker 也失败:', e2 && e2.message || e2);
+              for (const h of ssPPOCR.workers) { try { h.w.terminate(); } catch (_) {} }
+              ssPPOCR.workers = [];
+            }
+          }
         }
       }
 
-      // 回退：主线程单实例（原行为）
+      // 回退：主线程单实例（仅桌面/网页；移动端主线程加载 36MB 依赖会卡死 UI）
       if (!ssPPOCR.mode) {
-        // 等待 ESM 模块加载（paddleocr-loader.mjs 导出 window.PaddleOCR）
+        if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) {
+          throw new Error('OCR Worker 初始化失败（移动端无法回退主线程，详情见下方运行环境）');
+        }
+        // 主线程路径与 Worker 同依赖：先 opencv.js（classic UMD，挂全局 cv），再 ESM loader
+        if (typeof cv === 'undefined' || !cv.Mat) {
+          if (typeof cv === 'undefined') {
+            await new Promise((resolve, reject) => {
+              const s = document.createElement('script');
+              s.src = './ocr/opencv.js';
+              s.onload = () => resolve();
+              s.onerror = () => reject(new Error('opencv.js 加载失败（请确认 ocr/ 目录完整）'));
+              document.head.appendChild(s);
+            });
+          }
+          // opencv wasm 运行时异步初始化：轮询等 cv.Mat 可用（最多 15 秒）
+          for (let i = 0; i < 150; i++) {
+            const c = window.cv;
+            if (c && c.Mat) break;
+            if (c && typeof c.then === 'function') { try { await c; } catch (_) {} }
+            else await new Promise(r => setTimeout(r, 100));
+          }
+          if (!window.cv || !window.cv.Mat) throw new Error('opencv.js 运行时初始化超时');
+        }
+        // 主线程路径需要 window.PaddleOCR：index.html 不预加载，这里动态引入 ESM loader
         if (typeof PaddleOCR === 'undefined') {
-          throw new Error('PaddleOCR 模块未加载，请检查 ocr/paddleocr.mjs 是否存在');
+          await new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.type = 'module';
+            s.src = './ocr/paddleocr-loader.mjs';
+            s.onload = () => resolve();
+            s.onerror = () => reject(new Error('paddleocr-loader.mjs 加载失败（请确认 ocr/ 目录完整）'));
+            document.head.appendChild(s);
+          });
+          // 模块执行是异步的，轮询等待全局挂载
+          for (let i = 0; i < 50 && typeof PaddleOCR === 'undefined'; i++) {
+            await new Promise(r => setTimeout(r, 100));
+          }
+        }
+        if (typeof PaddleOCR === 'undefined') {
+          throw new Error('PaddleOCR 模块未加载（paddleocr-loader.mjs 已引入但未导出 PaddleOCR）');
         }
         ssPPOCR.ocrInstance = await PaddleOCR.create(options);
         ssPPOCR.mode = 'main';
         OCR_CONCURRENCY = 1;
-        console.log('[PP-OCR] 主线程单实例就绪（Worker 池不可用）');
+        console.log('[PP-OCR] 主线程单实例就绪（Worker 池不可用或保守模式）');
       }
 
       ssPPOCR.ready = true;
