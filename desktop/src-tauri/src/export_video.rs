@@ -890,7 +890,12 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
         .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
         .collect();
     if safe.is_empty() { return Err("无效的文件名".to_string()); }
-    let dir = dirs::download_dir().ok_or_else(|| "无法获取下载目录".to_string())?;
+    let dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")))
+        .or_else(|| dirs::home_dir())
+        .ok_or_else(|| "无法获取下载目录".to_string())?;
+    let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(&safe);
 
     let resp = ureq::get(&url)
