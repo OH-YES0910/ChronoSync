@@ -144,6 +144,15 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onPause() {
+        // 退到后台/退出前，让网页把本次识别结果存档为一条历史记录
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "window.csSaveHistoryOnExit && window.csSaveHistoryOnExit()", null)
+        }
+        super.onPause()
+    }
+
     override fun onDestroy() {
         if (::webView.isInitialized) {
             (webView.parent as? View)?.let { }

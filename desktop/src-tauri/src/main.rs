@@ -22,7 +22,12 @@ fn main() {
             export_video::open_external,
             export_video::download_file,
             export_video::install_update,
-            export_video::exit_app
+            export_video::exit_app,
+            export_video::save_history,
+            export_video::list_history,
+            export_video::load_history,
+            export_video::delete_history,
+            export_video::clear_history
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChronoSync native window");

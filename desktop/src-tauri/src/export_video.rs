@@ -953,3 +953,126 @@ pub fn install_update(path: String) -> Result<(), String> {
     }
     cmd.spawn().map(|_| ()).map_err(|e| format!("启动安装失败: {}", e))
 }
+
+// ===== 历史记录：每次识别结果一条，任务目录内保存 meta.json + 视频原件 =====
+
+fn history_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("com.chronosync.native")
+        .join("history")
+}
+
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if let Ok(meta) = e.metadata() {
+                if meta.is_file() { total += meta.len(); }
+            }
+        }
+    }
+    total
+}
+
+/// 保存一条历史记录：id 由前端生成，视频按顺序复制进任务目录。
+#[tauri::command]
+pub fn save_history(id: String, meta_json: String, src_paths: Vec<String>) -> Result<String, String> {
+    let safe_id: String = id.chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if safe_id.is_empty() { return Err("无效的记录 id".to_string()); }
+    let dir = history_root().join(&safe_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {}", e))?;
+    for (i, src) in src_paths.iter().enumerate() {
+        if src.is_empty() { continue; }
+        let src_path = std::path::Path::new(src);
+        if !src_path.exists() { continue; }
+        let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let dest = dir.join(format!("v{}.{}", i, ext));
+        std::fs::copy(src_path, &dest).map_err(|e| format!("复制视频失败: {}", e))?;
+    }
+    std::fs::write(dir.join("meta.json"), meta_json).map_err(|e| format!("写入记录失败: {}", e))?;
+    Ok(safe_id)
+}
+
+/// 列出历史记录摘要（按时间倒序）。
+#[tauri::command]
+pub fn list_history() -> Result<Vec<serde_json::Value>, String> {
+    let root = history_root();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() { continue; }
+            let meta_path = dir.join("meta.json");
+            let raw = match std::fs::read_to_string(&meta_path) { Ok(s) => s, Err(_) => continue };
+            let v: serde_json::Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => continue };
+            let id = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let created_at = v.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0);
+            let video_count = v.get("videos").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            out.push(serde_json::json!({
+                "id": id,
+                "name": v.get("name").and_then(|x| x.as_str()).unwrap_or("未命名记录"),
+                "module": v.get("module").and_then(|x| x.as_str()).unwrap_or(""),
+                "createdAt": created_at,
+                "videoCount": video_count,
+                "totalSize": dir_size(&dir),
+                "dir": dir.to_string_lossy().to_string()
+            }));
+        }
+    }
+    out.sort_by(|a, b| {
+        let ta = a.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0);
+        let tb = b.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    Ok(out)
+}
+
+/// 读取一条历史记录的完整 meta（含视频绝对路径）。
+#[tauri::command]
+pub fn load_history(id: String) -> Result<String, String> {
+    let dir = history_root().join(&id);
+    let meta_path = dir.join("meta.json");
+    let raw = std::fs::read_to_string(&meta_path).map_err(|e| format!("读取记录失败: {}", e))?;
+    let mut v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("解析记录失败: {}", e))?;
+    // 给每个视频附上绝对路径，供前端展示/恢复
+    if let Some(videos) = v.get_mut("videos").and_then(|x| x.as_array_mut()) {
+        for item in videos.iter_mut() {
+            if let Some(file) = item.get("file").and_then(|x| x.as_str()).map(|s| s.to_string()) {
+                let abs = dir.join(&file);
+                item["absPath"] = serde_json::Value::String(abs.to_string_lossy().to_string());
+            }
+        }
+    }
+    Ok(v.to_string())
+}
+
+/// 删除一条历史记录（含目录内视频）。
+#[tauri::command]
+pub fn delete_history(id: String) -> Result<bool, String> {
+    let dir = history_root().join(&id);
+    if !dir.exists() { return Ok(false); }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败: {}", e))?;
+    Ok(true)
+}
+
+/// 清空全部历史记录，返回释放的字节数。
+#[tauri::command]
+pub fn clear_history() -> Result<u64, String> {
+    let root = history_root();
+    let mut freed = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let size: u64 = std::fs::read_dir(&p).map(|rd2| {
+                    rd2.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+                }).unwrap_or(0);
+                if std::fs::remove_dir_all(&p).is_ok() { freed += size; }
+            }
+        }
+    }
+    Ok(freed)
+}

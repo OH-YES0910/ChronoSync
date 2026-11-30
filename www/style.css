@@ -1470,6 +1470,14 @@ button.btn-auto-detect {
   line-height: 1.6;
 }
 
+/* 历史记录详情等多行文本 */
+#alertMessage {
+  white-space: pre-line;
+  max-height: 46vh;
+  overflow-y: auto;
+  word-break: break-word;
+}
+
 .modal-submessage {
   color: var(--text-muted);
   font-size: 0.9rem;

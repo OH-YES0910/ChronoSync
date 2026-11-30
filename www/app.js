@@ -90,41 +90,187 @@ function csRelativeTime(ts) {
   return `${Math.floor(h / 24)} 天前`;
 }
 
-/** 是否为原生环境（桌面 Tauri / 安卓桥），历史管理仅在原生环境显示 */
+/** 是否为原生环境（桌面 Tauri / 安卓桥），历史记录仅在原生环境显示 */
 function csHasNativeStorage() {
-  return !!((window.__TAURI__ && window.__TAURI__.core) || (window.NativeBridge && window.NativeBridge.listStorage));
+  return !!((window.__TAURI__ && window.__TAURI__.core) ||
+    (window.NativeBridge && typeof window.NativeBridge.listHistory === 'function'));
 }
 
-async function csListStorage() {
+// ===== 历史记录：每次识别结果一条（任务目录 = meta.json + 视频原件） =====
+
+async function csHistoryList() {
   if (window.__TAURI__ && window.__TAURI__.core) {
-    return await window.__TAURI__.core.invoke('list_storage');
+    return await window.__TAURI__.core.invoke('list_history');
   }
-  const raw = window.NativeBridge.listStorage();
+  const raw = window.NativeBridge.listHistory();
   if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
   return JSON.parse(raw);
 }
 
-async function csDeleteStorage(path) {
+async function csHistoryLoad(id) {
   if (window.__TAURI__ && window.__TAURI__.core) {
-    return await window.__TAURI__.core.invoke('delete_storage', { path });
+    return JSON.parse(await window.__TAURI__.core.invoke('load_history', { id }));
   }
-  const raw = window.NativeBridge.deleteStorage(path);
+  const raw = window.NativeBridge.loadHistory(id);
+  if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
+  return JSON.parse(raw);
+}
+
+async function csHistoryDelete(id) {
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    return await window.__TAURI__.core.invoke('delete_history', { id });
+  }
+  const raw = window.NativeBridge.deleteHistory(id);
   if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
   return raw === 'true';
 }
 
-async function csClearStorage() {
+async function csHistoryClear() {
   if (window.__TAURI__ && window.__TAURI__.core) {
-    return await window.__TAURI__.core.invoke('clear_storage');
+    return await window.__TAURI__.core.invoke('clear_history');
   }
-  const raw = window.NativeBridge.clearStorage();
+  const raw = window.NativeBridge.clearHistory();
   if (typeof raw === 'string' && raw.startsWith('!')) throw new Error(raw.slice(1));
   return parseInt(raw, 10) || 0;
 }
 
-const CS_STORAGE_GROUP_LABEL = { uploads: '上传文件', speedFrames: '速度帧' };
+/** 写入一条历史记录（meta + 视频复制进任务目录） */
+async function csHistoryWrite(id, meta, srcPaths) {
+  const json = JSON.stringify(meta);
+  if (window.__TAURI__ && window.__TAURI__.core) {
+    return await window.__TAURI__.core.invoke('save_history', { id, metaJson: json, srcPaths });
+  }
+  if (window.NativeBridge && typeof window.NativeBridge.saveHistory === 'function') {
+    const r = window.NativeBridge.saveHistory(id, json, JSON.stringify(srcPaths));
+    if (typeof r === 'string' && r.startsWith('!')) throw new Error(r.slice(1));
+    return id;
+  }
+  throw new Error('当前环境不支持保存历史记录');
+}
 
-/** 渲染历史记录面板（主页下方；长按记录删除单条，底部可清除全部） */
+/** 把「片段对比」当前识别结果存成一条历史记录（扫描完成后调用） */
+let _csHistorySig = '';
+async function csHistorySaveSpeedscope() {
+  if (!csHasNativeStorage()) return;
+  try {
+    const vids = ssState.videos || [];
+    const data = ssState.speedData || {};
+    if (!vids.length || !Object.keys(data).length) return;
+    // 同一批视频 + 同样点数视为同一次结果，避免重复存档
+    const sig = vids.map(v => v.name).join('|') + '#' +
+      Object.keys(data).map(k => (data[k] || []).length).join(',');
+    if (sig === _csHistorySig) return;
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const id = 'h_' + Date.now();
+    const videos = vids.map((v, i) => {
+      const rawExt = String(v.name || '').split('.').pop() || 'mp4';
+      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt.toLowerCase() : 'mp4';
+      return {
+        name: v.name,
+        file: 'v' + i + '.' + ext,
+        duration: Number(v.duration) || 0,
+        points: (data[v.id] || []).length
+      };
+    });
+    const srcPaths = vids.map(v => v.nativePath || '');
+    if (!srcPaths.some(p => p)) return; // 没有落盘视频，跳过
+    const meta = {
+      id,
+      name: stamp + ' 片段对比 · ' + vids.map(v => v.name).join(' + '),
+      module: 'speedscope',
+      createdAt: Date.now(),
+      videos,
+      speedUnit: ssState.speedUnit,
+      speedMode: ssState.speedMode,
+      regions: ssState.regions,
+      speedData: data,
+      segmentRange: ssState.segmentRange,
+      scanResults: ssState.scanResults
+    };
+    await csHistoryWrite(id, meta, srcPaths);
+    _csHistorySig = sig;
+    console.log('[history] 已保存记录', id);
+    renderStoragePanel();
+  } catch (e) {
+    console.warn('[history] 保存失败:', e && e.message || e);
+  }
+}
+
+/** 把「同帧对比」当前状态存成一条历史记录（返回主页时调用） */
+let _csHistoryCsSig = '';
+async function csHistorySaveChronosync() {
+  if (!csHasNativeStorage()) return;
+  try {
+    const vids = state.videos || [];
+    if (!vids.length) return;
+    const frames = state.frames || {};
+    const sig = 'cs|' + vids.map(v => v.name).join('|') + '#' +
+      Object.keys(frames).map(k => (frames[k] || []).length).join(',');
+    if (sig === _csHistoryCsSig) return;
+    const srcPaths = vids.map(v => v.nativePath || '');
+    if (!srcPaths.some(p => p)) return;
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const id = 'h_' + Date.now();
+    const videos = vids.map((v, i) => {
+      const rawExt = String(v.name || '').split('.').pop() || 'mp4';
+      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt.toLowerCase() : 'mp4';
+      return {
+        name: v.name,
+        file: 'v' + i + '.' + ext,
+        duration: Number(v.duration) || 0,
+        frames: (frames[v.id] || []).length
+      };
+    });
+    const meta = {
+      id,
+      name: stamp + ' 同帧对比 · ' + vids.map(v => v.name).join(' + '),
+      module: 'chronosync',
+      createdAt: Date.now(),
+      videos,
+      regions: state.regions,
+      frames,
+      offsets: state.offsets,
+      bestOffset: state.bestOffset
+    };
+    await csHistoryWrite(id, meta, srcPaths);
+    _csHistoryCsSig = sig;
+    console.log('[history] 已保存同帧记录', id);
+    renderStoragePanel();
+  } catch (e) {
+    console.warn('[history] 同帧保存失败:', e && e.message || e);
+  }
+}
+
+// 供原生在应用退到后台/关闭时调用（安卓 onPause、桌面关闭前）
+window.csSaveHistoryOnExit = function () {
+  try {
+    if ((ssState.videos || []).length) csHistorySaveSpeedscope();
+    if ((state.videos || []).length) csHistorySaveChronosync();
+  } catch (_) {}
+};
+// 桌面/网页关闭窗口前尽力存档（IPC 可能被中断，主要依赖返回主页时保存 + 120s 兜底）
+window.addEventListener('beforeunload', () => {
+  try { window.csSaveHistoryOnExit(); } catch (_) {}
+});
+
+// 兜底：识别完成后 2 分钟静默存档一次，避免没按返回键直接退出应用导致结果丢失
+let _csHistoryFallbackTimer = null;
+function csScheduleHistoryFallback() {
+  if (!csHasNativeStorage()) return;
+  if (_csHistoryFallbackTimer) clearTimeout(_csHistoryFallbackTimer);
+  _csHistoryFallbackTimer = setTimeout(() => {
+    _csHistoryFallbackTimer = null;
+    csHistorySaveSpeedscope();
+  }, 120000);
+}
+
+const CS_HISTORY_MODULE_LABEL = { speedscope: '片段对比', chronosync: '同帧对比' };
+
+/** 渲染历史记录面板（主页下方；点击查看详情，长按/右键删除） */
 async function renderStoragePanel() {
   const row = document.getElementById('storagePanel');
   const body = document.getElementById('storageBody');
@@ -134,89 +280,134 @@ async function renderStoragePanel() {
 
   let items;
   try {
-    items = await csListStorage();
+    items = await csHistoryList();
   } catch (e) {
     row.hidden = true;
-    console.warn('[storage] 列举失败:', e);
+    console.warn('[history] 列举失败:', e);
     return;
   }
   row.hidden = false;
 
-  const total = items.reduce((s, it) => s + (it.size || 0), 0);
-  const groups = {};
-  for (const it of items) {
-    (groups[it.group] = groups[it.group] || { count: 0, size: 0 });
-    groups[it.group].count++;
-    groups[it.group].size += it.size || 0;
-  }
+  const total = items.reduce((s, it) => s + (it.totalSize || 0), 0);
   summary.innerHTML = items.length === 0
-    ? `${icon('check')} 暂无历史记录`
-    : `共 <strong>${items.length}</strong> 条 · 合计 <strong>${csFmtSize(total)}</strong>` +
-      Object.entries(groups).map(([g, v]) => `<br><small>${CS_STORAGE_GROUP_LABEL[g] || g}：${v.count} 条 · ${csFmtSize(v.size)}</small>`).join('') +
-      `<br><small class="storage-hint">长按记录可删除单条</small>`;
+    ? `${icon('check')} 暂无历史记录（完成一次识别后自动保存）`
+    : `共 <strong>${items.length}</strong> 条记录 · 占用 <strong>${csFmtSize(total)}</strong>` +
+      `<br><small class="storage-hint">点击查看详情 · 长按删除单条</small>`;
 
   body.innerHTML = items.length === 0 ? '' : items.map((it, i) => {
-    const label = CS_STORAGE_GROUP_LABEL[it.group] || it.group;
-    // 文件名带 13 位时间戳前缀（落盘去重用），显示时剥掉便于辨认；完整名与路径保留在 title
-    const displayName = String(it.name).replace(/^\d{10,}_/, '');
-    return `<span class="storage-item" data-idx="${i}" title="${escapeHTML(it.name)}&#10;${escapeHTML(it.path)}">
+    const label = CS_HISTORY_MODULE_LABEL[it.module] || '记录';
+    const d = new Date(it.createdAt || Date.now());
+    const pad = n => String(n).padStart(2, '0');
+    const time = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const cleanName = String(it.name || '').replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} /, '');
+    return `<span class="storage-item" data-idx="${i}" title="${escapeHTML(it.name)}">
       <span class="storage-item-main">
-        <span class="storage-item-name">${escapeHTML(displayName)}</span>
-        <span class="storage-item-meta">${label} · ${csFmtSize(it.size)} · ${csRelativeTime(it.modifiedMs)}</span>
+        <span class="storage-item-name">${escapeHTML(cleanName)}</span>
+        <span class="storage-item-meta">${label} · ${it.videoCount || 0} 个视频 · ${csFmtSize(it.totalSize || 0)} · ${time}</span>
       </span>
     </span>`;
   }).join('');
 
-  // 长按（触摸/鼠标按住 600ms）或右键删除单条；滚动列表（移动超过阈值）不触发
-  if (items.length) {
-    Array.from(body.querySelectorAll('.storage-item')).forEach(el => {
-      const idx = Number(el.dataset.idx);
-      const it = items[idx];
-      if (!it) return;
-      let timer = null;
-      let startX = 0, startY = 0;
-      const clear = () => {
-        if (timer) { clearTimeout(timer); timer = null; }
+  // 点击查看详情；长按（600ms）或右键删除；滚动（移动>10px）取消长按
+  Array.from(body.querySelectorAll('.storage-item')).forEach(el => {
+    const idx = Number(el.dataset.idx);
+    const it = items[idx];
+    if (!it) return;
+    let timer = null, startX = 0, startY = 0, longFired = false;
+    const clear = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      el.classList.remove('pressing');
+    };
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      startX = e.clientX || 0;
+      startY = e.clientY || 0;
+      longFired = false;
+      el.classList.add('pressing');
+      timer = setTimeout(() => {
+        timer = null;
+        longFired = true;
         el.classList.remove('pressing');
-      };
-      el.addEventListener('pointerdown', (e) => {
-        if (e.button !== undefined && e.button !== 0) return;
-        startX = e.clientX || 0;
-        startY = e.clientY || 0;
-        el.classList.add('pressing');
-        timer = setTimeout(() => {
-          timer = null;
-          el.classList.remove('pressing');
-          csDeleteStorageEntry(it.path, it.name);
-        }, 600);
-      });
-      // 手指/指针移动超过 10px 视为滚动，取消长按
-      el.addEventListener('pointermove', (e) => {
-        if (!timer) return;
-        const dx = Math.abs((e.clientX || 0) - startX);
-        const dy = Math.abs((e.clientY || 0) - startY);
-        if (dx > 10 || dy > 10) clear();
-      });
-      el.addEventListener('pointerup', clear);
-      el.addEventListener('pointerleave', clear);
-      el.addEventListener('pointercancel', clear);
-      el.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        clear();
-        csDeleteStorageEntry(it.path, it.name);
-      });
+        csHistoryDeleteEntry(it.id, it.name);
+      }, 600);
     });
-  }
+    el.addEventListener('pointermove', (e) => {
+      if (!timer) return;
+      if (Math.abs((e.clientX || 0) - startX) > 10 || Math.abs((e.clientY || 0) - startY) > 10) clear();
+    });
+    el.addEventListener('pointerup', () => {
+      const wasLong = longFired;
+      clear();
+      if (!wasLong) csHistoryShowEntry(it.id);
+    });
+    el.addEventListener('pointerleave', clear);
+    el.addEventListener('pointercancel', clear);
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      clear();
+      csHistoryDeleteEntry(it.id, it.name);
+    });
+  });
 
   const clearBtn = document.getElementById('storageClearBtn');
   if (clearBtn) clearBtn.disabled = items.length === 0;
 }
 
-async function csDeleteStorageEntry(path, name) {
-  const ok = await showConfirm('删除这条历史记录？', `将删除「${String(name || '').replace(/^\d{10,}_/, '')}」。此操作不可恢复。`);
+/** 查看一条历史记录详情（视频清单 + 识别数据概览） */
+async function csHistoryShowEntry(id) {
+  try {
+    const meta = await csHistoryLoad(id);
+    const vids = meta.videos || [];
+    const data = meta.speedData || {};
+    const lines = [];
+    lines.push(`模块：${CS_HISTORY_MODULE_LABEL[meta.module] || meta.module || '记录'}`);
+    lines.push(`时间：${new Date(meta.createdAt || Date.now()).toLocaleString('zh-CN')}`);
+    lines.push('');
+    lines.push('视频：');
+    vids.forEach(v => {
+      const dur = Number(v.duration) || 0;
+      lines.push(`· ${v.name}${dur ? '（' + dur.toFixed(1) + 's）' : ''}`);
+    });
+    const ids = Object.keys(data);
+    if (ids.length) {
+      const totalPts = ids.reduce((s, k) => s + (data[k] || []).length, 0);
+      lines.push('');
+      lines.push(`识别结果：${ids.length} 个视频 · 共 ${totalPts} 个采样点`);
+      const first = data[ids[0]] || [];
+      if (first.length) {
+        const speeds = first.map(p => p.speed).filter(s => typeof s === 'number' && isFinite(s) && s > 0);
+        if (speeds.length) {
+          lines.push(`速度范围：${Math.min.apply(null, speeds).toFixed(1)} ~ ${Math.max.apply(null, speeds).toFixed(1)} km/h`);
+        }
+      }
+    }
+    // 同帧对比记录：显示逐帧读取数量与对齐偏移
+    const frames = meta.frames || {};
+    const frameIds = Object.keys(frames);
+    if (frameIds.length) {
+      const totalFrames = frameIds.reduce((s, k) => s + (frames[k] || []).length, 0);
+      lines.push('');
+      lines.push(`识别结果：${frameIds.length} 个视频 · 共 ${totalFrames} 帧读数`);
+      if (typeof meta.bestOffset === 'number' && meta.bestOffset) {
+        lines.push(`对齐偏移：${meta.bestOffset.toFixed(3)}s`);
+      }
+    }
+    if (meta.segmentRange) {
+      lines.push('');
+      lines.push(`路程范围：${meta.segmentRange.start}% ~ ${meta.segmentRange.end}%`);
+    }
+    showAlert('历史记录详情', lines.join('\n'), 'check');
+  } catch (e) {
+    showAlert('读取失败', String(e.message || e), 'x-circle');
+  }
+}
+
+async function csHistoryDeleteEntry(id, name) {
+  const clean = String(name || '').replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} /, '');
+  const ok = await showConfirm('删除这条历史记录？', `将删除「${clean}」及其视频文件。此操作不可恢复。`);
   if (!ok) return;
   try {
-    await csDeleteStorage(path);
+    await csHistoryDelete(id);
     await renderStoragePanel();
   } catch (e) {
     showAlert('删除失败', String(e.message || e), 'x-circle');
@@ -224,10 +415,10 @@ async function csDeleteStorageEntry(path, name) {
 }
 
 async function csClearStorageAll() {
-  const ok = await showConfirm('清除全部历史记录？', '将删除所有历史记录文件。此操作不可恢复。');
+  const ok = await showConfirm('清除全部历史记录？', '将删除所有历史记录及其视频文件。此操作不可恢复。');
   if (!ok) return;
   try {
-    const freed = await csClearStorage();
+    const freed = await csHistoryClear();
     await renderStoragePanel();
     showAlert('已清除', `已释放 ${csFmtSize(freed)} 磁盘空间`, 'check');
   } catch (e) {
@@ -792,9 +983,18 @@ function confirmExit(moduleId) {
   const hasSSData = ssState.videos.length > 0 || Object.keys(ssState.regions).length > 0;
   
   if (hasCSData || hasSSData) {
-    // 显示自定义确认弹窗
+    // 显示自定义确认弹窗：原生端会先存档到历史记录，网页端无存档需提示数据丢失
     state.pendingExit = moduleId;
     const modal = document.getElementById('confirmModal');
+    const msg = modal.querySelector('.modal-message');
+    const sub = modal.querySelector('.modal-submessage');
+    if (csHasNativeStorage()) {
+      if (msg) msg.textContent = '确认返回主页吗？';
+      if (sub) sub.textContent = '本次识别结果会保存到历史记录。';
+    } else {
+      if (msg) msg.textContent = '返回主页将清空当前所有数据，包括已上传的视频和识别结果。';
+      if (sub) sub.textContent = '确定要离开吗？';
+    }
     modal.classList.remove('hidden');
     modal.style.display = 'flex';
     const firstBtn = modal.querySelector('button');
@@ -877,9 +1077,19 @@ function showConfirm(title, message) {
   });
 }
 
-function confirmExitAction() {
+async function confirmExitAction() {
   const moduleId = state.pendingExit;
   closeModal();
+  // 原生端：离开前把本次识别结果存档（一条记录 = 视频 + 识别结果 + 参数）
+  if (csHasNativeStorage()) {
+    const btn = document.querySelector('#confirmModal .modal-btn-confirm');
+    try {
+      if (btn) btn.disabled = true;
+      if (moduleId === 'speedscope') await csHistorySaveSpeedscope();
+      else if (moduleId === 'chronosync') await csHistorySaveChronosync();
+    } catch (_) {}
+    finally { if (btn) btn.disabled = false; }
+  }
   goToHome(moduleId);
 }
 
@@ -3712,6 +3922,8 @@ async function ssAnalyzeVideos() {
     if (exportSectionErr) { exportSectionErr.classList.add('hidden'); exportSectionErr.style.display = 'none'; }
   } finally {
     ssState.scanning = false;
+    // 兜底存档：正常路径是用户按返回离开时保存，这里防止直接退出应用丢结果
+    try { csScheduleHistoryFallback(); } catch (_) {}
     // 重新启用分析按钮
     const analyzeBtn2 = document.getElementById('ss-nextBtn2');
     if (analyzeBtn2) analyzeBtn2.disabled = false;

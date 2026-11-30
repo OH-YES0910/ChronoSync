@@ -483,6 +483,114 @@ class NativeBridge(private val context: Context) {
         }
     }
 
+    // ===== 历史记录：每次识别结果一条，任务目录内保存 meta.json + 视频原件 =====
+
+    private fun historyRoot(): File = File(context.filesDir, "history").apply { mkdirs() }
+
+    /** 保存一条历史记录；成功返回空串，失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun saveHistory(id: String, metaJson: String, srcPathsJson: String): String {
+        return try {
+            val safeId = id.map { c ->
+                if (c.isLetterOrDigit() || c == '_' || c == '-') c else '_'
+            }.joinToString("")
+            if (safeId.isEmpty()) return "!无效的记录 id"
+            val dir = File(historyRoot(), safeId).apply { mkdirs() }
+            val arr = org.json.JSONArray(srcPathsJson)
+            for (i in 0 until arr.length()) {
+                val src = arr.optString(i, "")
+                if (src.isEmpty()) continue
+                val sf = File(src)
+                if (!sf.exists()) continue
+                val ext = sf.extension.ifEmpty { "mp4" }
+                sf.copyTo(File(dir, "v$i.$ext"), overwrite = true)
+            }
+            File(dir, "meta.json").writeText(metaJson, Charsets.UTF_8)
+            ""
+        } catch (e: Exception) {
+            "!saveHistory: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 列出历史记录摘要（JSON 数组字符串，按时间倒序）；失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun listHistory(): String {
+        return try {
+            val items = mutableListOf<JSONObject>()
+            historyRoot().listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                val meta = File(dir, "meta.json")
+                if (!meta.exists()) return@forEach
+                try {
+                    val v = JSONObject(meta.readText(Charsets.UTF_8))
+                    val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    items.add(JSONObject()
+                        .put("id", dir.name)
+                        .put("name", v.optString("name", "未命名记录"))
+                        .put("module", v.optString("module", ""))
+                        .put("createdAt", v.optLong("createdAt", 0))
+                        .put("videoCount", v.optJSONArray("videos")?.length() ?: 0)
+                        .put("totalSize", size)
+                        .put("dir", dir.absolutePath))
+                } catch (_: Exception) { }
+            }
+            items.sortByDescending { it.optLong("createdAt", 0) }
+            val out = org.json.JSONArray()
+            items.forEach { out.put(it) }
+            out.toString()
+        } catch (e: Exception) {
+            "!listHistory: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 读取一条历史记录的完整 meta（附视频绝对路径）；失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun loadHistory(id: String): String {
+        return try {
+            val dir = File(historyRoot(), id)
+            val meta = File(dir, "meta.json")
+            if (!meta.exists()) return "!记录不存在"
+            val v = JSONObject(meta.readText(Charsets.UTF_8))
+            val videos = v.optJSONArray("videos")
+            if (videos != null) {
+                for (i in 0 until videos.length()) {
+                    val item = videos.optJSONObject(i) ?: continue
+                    val file = item.optString("file", "")
+                    if (file.isNotEmpty()) item.put("absPath", File(dir, file).absolutePath)
+                }
+            }
+            v.toString()
+        } catch (e: Exception) {
+            "!loadHistory: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 删除一条历史记录；成功返回 "true"/"false"，失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun deleteHistory(id: String): String {
+        return try {
+            val dir = File(historyRoot(), id)
+            if (!dir.exists()) return "false"
+            dir.deleteRecursively().toString()
+        } catch (e: Exception) {
+            "!deleteHistory: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    /** 清空全部历史记录；返回释放的字节数（十进制字符串），失败返回 "!" + 错误 */
+    @JavascriptInterface
+    fun clearHistory(): String {
+        return try {
+            var freed = 0L
+            historyRoot().listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                if (dir.deleteRecursively()) freed += size
+            }
+            freed.toString()
+        } catch (e: Exception) {
+            "!clearHistory: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     /** 用系统播放器打开导出的视频（媒体库 content:// 打开），成功返回 true */
     @JavascriptInterface
     fun openVideo(path: String): Boolean {
