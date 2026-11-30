@@ -10,7 +10,6 @@ ChronoSync/
 ├─ www/        网页版源码（唯一一份，三端共享）
 ├─ desktop/    Windows 桌面壳（Tauri v2）
 ├─ android/    安卓壳（WebView + 原生桥）
-├─ testdata/   测试用短视频（不打包进任何产物）
 ├─ tests/      解析器单元测试（node tests/parsers.test.mjs）
 ```
 
