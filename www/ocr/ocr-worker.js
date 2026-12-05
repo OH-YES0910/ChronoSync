@@ -38,12 +38,28 @@ function normalizeOptions(options) {
   return o;
 }
 
+// opencv.js 是 Emscripten 产物：importScripts 返回时 wasm 运行时仍在异步初始化，
+// cv.Mat 此时还不可用。必须等它就绪再 create()，否则慢设备上 PaddleOCR.create 会抛
+// "Cannot read properties of undefined (reading 'Mat')" —— 这正是部分手机 OCR 初始化失败的根因。
+async function waitOpenCvReady() {
+  if (self.cv && self.cv.Mat) return true;
+  for (let i = 0; i < 600; i++) {   // 最多 60 秒，慢设备给足时间
+    const c = self.cv;
+    if (c && c.Mat) return true;
+    // 注意：不能 await c —— 非 MODULARIZE 的 cv 是普通对象；
+    // 若是 thenable，其 then 可能永不 resolve（wasm 通过回调而非 Promise 初始化），await 会永久卡死。
+    await new Promise(r => setTimeout(r, 100));
+  }
+  throw new Error('opencv.js 运行时初始化超时（cv.Mat 不可用）');
+}
+
 function ensureOcr(options) {
   if (!initPromise) {
     initPromise = (async () => {
       if (!self.cv) {
         importScripts('./opencv.js');
       }
+      await waitOpenCvReady();   // 关键：等 wasm 运行时真正就绪
       const mod = await import('./paddleocr.mjs');
       ocrInstance = await mod.PaddleOCR.create(normalizeOptions(options));
       return true;

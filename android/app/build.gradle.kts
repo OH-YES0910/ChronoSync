@@ -26,8 +26,8 @@ android {
         applicationId = "com.chronosync.nativebridge"
         minSdk = 24
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0.3"
+        versionCode = 8
+        versionName = "2.0.4"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

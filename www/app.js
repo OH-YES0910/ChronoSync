@@ -7965,31 +7965,40 @@ async function ssOcrPPInit(conservative) {
           OCR_CONCURRENCY = n;
           console.log(`[PP-OCR] Worker 池就绪：${n} 实例并行（backend=auto）`);
         } catch (e) {
-          console.warn('[PP-OCR] Worker 池初始化失败:', e && e.message || e);
+          const firstErr = (e && e.message) || String(e);
+          console.warn('[PP-OCR] Worker 池初始化失败:', firstErr);
           for (const h of ssPPOCR.workers) { try { h.w.terminate(); } catch (_) {} }
           ssPPOCR.workers = [];
-          // 池失败常见原因：多实例并发占内存/解码器。降级为单 Worker 重试，成功率更高
-          if (ssOcrWorkerCount() > 1) {
-            try {
-              console.log('[PP-OCR] 降级为单 Worker 重试…');
-              const h = await ssSpawnOcrWorker(options);
-              ssPPOCR.workers = [h];
-              ssPPOCR.mode = 'worker';
-              OCR_CONCURRENCY = 1;
-              console.log('[PP-OCR] 单 Worker 就绪（Worker 池不可用）');
-            } catch (e2) {
-              console.warn('[PP-OCR] 单 Worker 也失败:', e2 && e2.message || e2);
-              for (const h of ssPPOCR.workers) { try { h.w.terminate(); } catch (_) {} }
-              ssPPOCR.workers = [];
-            }
+          // 池失败后一律降级为单 Worker 重试（不管池原本是几个），并用最保守的 ort 配置。
+          // 「backend=auto」在部分设备上会尝试 WebGPU 后卡死；强制 wasm 单线程更稳。
+          try {
+            console.log('[PP-OCR] 降级为单 Worker + wasm 单线程重试…');
+            const safeOptions = {
+              ...options,
+              ortOptions: { backend: 'wasm', wasmPaths: '/', numThreads: 1 }
+            };
+            const h = await ssSpawnOcrWorker(safeOptions);
+            ssPPOCR.workers = [h];
+            ssPPOCR.mode = 'worker';
+            OCR_CONCURRENCY = 1;
+            console.log('[PP-OCR] 单 Worker（wasm）就绪');
+          } catch (e2) {
+            const secondErr = (e2 && e2.message) || String(e2);
+            console.warn('[PP-OCR] 单 Worker（wasm）也失败:', secondErr);
+            // 把真实错误存下来，供最终诊断弹窗展示（不再只报笼统的「Worker 初始化失败」）
+            ssPPOCR.initError = `Worker 池失败：${firstErr}；单 Worker 重试失败：${secondErr}`;
+            for (const h of ssPPOCR.workers) { try { h.w.terminate(); } catch (_) {} }
+            ssPPOCR.workers = [];
           }
         }
       }
 
-      // 回退：主线程单实例（仅桌面/网页；移动端主线程加载 36MB 依赖会卡死 UI）
+      // 回退：主线程单实例（Worker 池与单 Worker 都失败时的最后兜底）
       if (!ssPPOCR.mode) {
+        // 移动端主线程加载 36MB 依赖会卡死 UI（实测 >90s 无响应），跳过并显示真实 Worker 错误
         if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) {
-          throw new Error('OCR Worker 初始化失败（移动端无法回退主线程，详情见下方运行环境）');
+          const detail = ssPPOCR.initError || 'Worker 初始化失败（未知原因）';
+          throw new Error(detail);
         }
         // 主线程路径与 Worker 同依赖：先 opencv.js（classic UMD，挂全局 cv），再 ESM loader
         if (typeof cv === 'undefined' || !cv.Mat) {

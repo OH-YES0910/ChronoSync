@@ -1,20 +1,20 @@
 {
-  "version": "2.0.3",
-  "versionCode": 7,
-  "date": "2026-11-30",
+  "version": "2.0.4",
+  "versionCode": 8,
+  "date": "2026-12-05",
   "changelog": [
-    "修复部分安卓设备识别速度曲线时报「OCR初始化失败」的问题",
-    "OCR 初始化失败时会显示运行环境诊断信息，便于定位原因",
-    "OCR Worker 池加载失败时自动降级为单 Worker 重试，提升兼容性"
+    "修复部分安卓设备打开就报「OCR 初始化失败」的根因：OCR Worker 里 opencv 运行时尚未就绪就初始化模型",
+    "Worker 池初始化失败时自动降级为单 Worker（wasm 单线程）重试，双保险",
+    "初始化失败时显示真实错误原因，不再只有笼统提示"
   ],
   "files": {
     "gitee": {
-      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.3/ChronoSync-2.0.3-windows-x64-setup.exe",
-      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.3/ChronoSync-2.0.3-android-arm64.apk"
+      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-windows-x64-setup.exe",
+      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-android-arm64.apk"
     },
     "github": {
-      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.3/ChronoSync-2.0.3-windows-x64-setup.exe",
-      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.3/ChronoSync-2.0.3-android-arm64.apk"
+      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-windows-x64-setup.exe",
+      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-android-arm64.apk"
     }
   }
 }
