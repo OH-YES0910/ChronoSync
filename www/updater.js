@@ -8,7 +8,7 @@
     'https://gitee.com/harry09217891/ChronoSync/raw/main/www/update.json',
     'https://oh-yes0910.github.io/ChronoSync/update.json'
   ];
-  const CURRENT_VERSION = '2.0.3'; // 兜底版本号（网页端使用）
+  const CURRENT_VERSION = '2.0.4'; // 兜底版本号（网页端使用）
   const KEY_SKIP = 'csUpdateSkipVersion';
   const KEY_LAST_CHECK = 'csUpdateLastCheck';
   const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 每 6 小时最多自动检查一次
