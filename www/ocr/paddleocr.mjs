@@ -19032,7 +19032,9 @@ function chunkArray(items, size) {
   return chunks;
 }
 function deepClone(value) {
-  return structuredClone(value);
+  // structuredClone 在旧版 Android WebView（Chrome < 98）不存在；
+  // 这里只克隆纯配置对象（字符串/数字/布尔/数组/嵌套对象），JSON 往返足够且兼容性最好。
+  return JSON.parse(JSON.stringify(value));
 }
 async function runInference(session, inputTensor) {
   const inputName = session.inputNames[0];

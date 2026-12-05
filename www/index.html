@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';">
   <title>ChronoSync</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236366f1' stroke-width='2' stroke-linecap='round'><circle cx='12' cy='13.5' r='7'/><path d='M12 6.5V4M9 3h6M12 13.5V10'/></svg>">
-  <link rel="stylesheet" href="style.css?v=171">
+  <link rel="stylesheet" href="style.css?v=172">
 </head>
 <body>
   <!-- ===== 内联 SVG 图标雪碧图（替代 emoji：跨平台渲染一致、可着色、可控制线宽） ===== -->
@@ -213,6 +213,7 @@
             <span class="step-number" aria-hidden="true">2</span>
             <h2 id="ss-step2-heading">配置区域</h2>
             <button class="btn btn-secondary step-header-actions" onclick="ssGoToStep(1)"><svg class="icon"><use href="#i-arrow-left"/></svg><span>重新上传</span></button>
+            <button class="btn-action" onclick="ssAutoDetectAll()"><svg class="icon"><use href="#i-scan"/></svg><span>自动识别</span></button>
           </div>
           
           <ul class="hint-chips">
@@ -434,8 +435,9 @@
 
   <script src="./mp4box.min.js?v=1"></script>
   <script src="./webcodecs-export.js?v=6"></script>
-  <script src="app.js?v=203"></script>
+  <script src="hud-auto-detect.js?v=3"></script>
+  <script src="app.js?v=212"></script>
   <script src="native-window.js?v=3"></script>
-  <script src="updater.js?v=8"></script>
+  <script src="updater.js?v=9"></script>
 </body>
 </html>

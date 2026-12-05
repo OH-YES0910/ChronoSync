@@ -1,20 +1,21 @@
 {
-  "version": "2.0.4",
-  "versionCode": 8,
+  "version": "2.0.5",
+  "versionCode": 9,
   "date": "2026-12-05",
   "changelog": [
-    "修复部分安卓设备打开就报「OCR 初始化失败」的根因：OCR Worker 里 opencv 运行时尚未就绪就初始化模型",
-    "Worker 池初始化失败时自动降级为单 Worker（wasm 单线程）重试，双保险",
-    "初始化失败时显示真实错误原因，不再只有笼统提示"
+    "片段对比新增 HUD 区域自动识别：一键识别路程/计时器/速度，抽帧与按钮样式与同帧对比一致",
+    "修复自动识别框偏到视频黑边：按视频原始比例做坐标转换",
+    "修复路程框把「排名 1/1」框入导致百分比读数错误",
+    "修复部分旧安卓设备 OCR 初始化报 structuredClone is not defined"
   ],
   "files": {
     "gitee": {
-      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-windows-x64-setup.exe",
-      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-android-arm64.apk"
+      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-windows-x64-setup.exe",
+      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-android-arm64.apk"
     },
     "github": {
-      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-windows-x64-setup.exe",
-      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.4/ChronoSync-2.0.4-android-arm64.apk"
+      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-windows-x64-setup.exe",
+      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-android-arm64.apk"
     }
   }
 }

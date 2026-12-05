@@ -3486,8 +3486,10 @@ function ssInitRegionSelection() {
       
       <div class="ss-region-controls">
         <input type="range" id="ss-seek-${v.id}" min="0" max="100" value="10">
-        <button onclick="ssRandomSeek('${v.id}')">${icon('dice')}<span>随机</span></button>
+        <button type="button" onclick="ssRandomSeek('${v.id}')">${icon('dice')}<span>随机</span></button>
       </div>
+
+      <div class="region-display" id="ss-autodetect-status-${v.id}">未识别 · 点击标题栏「自动识别」一键识别全部</div>
       
       <div class="ss-region-status">
         <span class="ss-status-item" id="ss-status-distance-${v.id}">路程: 未选择</span>
@@ -3566,6 +3568,187 @@ function ssUpdateButtons() {
 
   document.getElementById('ss-nextBtn1').disabled = !step1Ready;
   document.getElementById('ss-nextBtn2').disabled = !step2Ready;
+}
+
+// ===== SpeedScope HUD 区域自动识别 =====
+// 用 PP-OCR 在整帧上检测文字框，按文本模式归类出 路程 / 计时器 / 速度 三个区域
+// per-video 防重入锁（并行识别多个视频时互不阻塞）
+const _ssAutoDetectBusyIds = new Set();
+
+/** 把识别结果写入状态并刷新界面上的框与状态文字 */
+function ssApplyAutoDetectedRegions(videoId, regions) {
+  Object.assign(ssState.regions[videoId], regions);
+  ssApplyRegionBoxes(videoId);
+  const label = { distance: '路程', timer: '计时器', speed: '速度' };
+  for (const type of ['distance', 'timer', 'speed']) {
+    const r = ssState.regions[videoId][type];
+    const statusEl = document.getElementById(`ss-status-${type}-${videoId}`);
+    if (!r || !statusEl) continue;
+    statusEl.textContent = `${label[type]}: ${r.x}%, ${r.y}%, ${r.w}%, ${r.h}%`;
+    statusEl.style.color = 'var(--success)';
+  }
+  ssUpdateButtons();
+}
+
+/**
+ * seek 到指定秒数并等待画面解码就绪（与同帧对比 autoDetectRegion 的 sampleFrame 一致）：
+ * seeked 事件 + 2 秒超时兜底，校验落点偏差<1 秒，再等一次 RAF 确保画面渲染。
+ * 返回 canvas 画面供 OCR；中心像素过暗（黑帧/过场）返回 null。
+ */
+async function ssSeekFrame(video, targetTime) {
+  if (targetTime < 1) return null;
+  video.currentTime = targetTime;
+  await new Promise(resolve => {
+    const h = () => { video.removeEventListener('seeked', h); resolve(); };
+    video.addEventListener('seeked', h);
+    setTimeout(resolve, 2000); // 2 秒超时兜底
+  });
+  if (Math.abs(video.currentTime - targetTime) > 1) return null; // seek 失败
+  // 等一次 RAF 确保画面渲染；后台/失焦时 RAF 可能暂停，加超时兜底避免卡死
+  await new Promise(r => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; r(); } };
+    requestAnimationFrame(finish);
+    setTimeout(finish, 500);
+  });
+
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  canvas.width = vw; canvas.height = vh;
+  ctx.drawImage(video, 0, 0, vw, vh);
+  // 黑帧检测：画面中心过暗说明是过场/黑屏，跳过
+  const c = ctx.getImageData(Math.floor(vw * 0.5), Math.floor(vh * 0.5), 1, 1).data;
+  if (Math.round((c[0] + c[1] + c[2]) / 3) < 10) return null;
+  return canvas;
+}
+
+/**
+ * 多帧投票（与同帧对比一致）：把位置相近（中心差<5% 画面）的候选聚成一簇，
+ * 取票数最多的簇，对簇内坐标取算术平均。个别帧误检会被多数帧的正确结果稀释。
+ */
+function ssVoteRegions(candidates) {
+  const out = {};
+  for (const type of ['distance', 'timer', 'speed']) {
+    const list = candidates.filter(c => c.regions && c.regions[type]);
+    if (!list.length) continue;
+    const clusters = [];
+    for (const r0 of list) {
+      const r = r0.regions[type];
+      const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+      let matched = false;
+      for (const cl of clusters) {
+        if (Math.abs(cx - cl.cx) < 5 && Math.abs(cy - cl.cy) < 5) {
+          cl.items.push(r);
+          cl.cx = cl.items.reduce((s, i) => s + i.x + i.w / 2, 0) / cl.items.length;
+          cl.cy = cl.items.reduce((s, i) => s + i.y + i.h / 2, 0) / cl.items.length;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) clusters.push({ cx, cy, items: [r] });
+    }
+    clusters.sort((a, b) => b.items.length - a.items.length);
+    const win = clusters[0].items;
+    const avg = key => +(win.reduce((s, i) => s + i[key], 0) / win.length).toFixed(1);
+    out[type] = { x: avg('x'), y: avg('y'), w: avg('w'), h: avg('h') };
+  }
+  return out;
+}
+
+/** 等待视频元数据/首帧就绪（配置页刚打开时 videoWidth 可能还是 0） */
+function ssWaitVideoReady(video, ms = 10000) {
+  if (video.videoWidth && video.readyState >= 2) return Promise.resolve(true);
+  // 视频源本身损坏/格式不支持时立即失败，不必白等超时
+  if (video.error) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const t = setTimeout(() => done(false), ms);
+    const done = (ok) => {
+      clearTimeout(t);
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('loadedmetadata', onReady);
+      resolve(ok);
+    };
+    const onReady = () => { if (video.videoWidth) done(true); };
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('loadedmetadata', onReady);
+    // 主动触发加载（某些情况下 src 已设但未开始 load）
+    try { if (video.readyState === 0) video.load(); } catch (_) {}
+    if (video.videoWidth) done(true);
+  });
+}
+
+/** 自动识别单个视频的 HUD 区域：8 帧均匀采样 + 黑帧检测 + 多帧投票（与同帧对比一致） */
+async function ssAutoDetectRegions(videoId) {
+  if (_ssAutoDetectBusyIds.has(videoId)) return;
+  const video = document.getElementById(`ss-video-${videoId}`);
+  if (!video) { showAlert('无法识别', '找不到视频画面'); return; }
+  if (!await ssWaitVideoReady(video)) { showAlert('无法识别', '视频画面还没加载好，请稍等再试'); return; }
+
+  _ssAutoDetectBusyIds.add(videoId);
+  const display = document.getElementById(`ss-autodetect-status-${videoId}`);
+  const oldTime = video.currentTime;
+  const setStatus = (text, color) => {
+    if (!display) return;
+    display.textContent = text;
+    display.style.color = color || 'var(--text-muted)';
+  };
+  setStatus('正在自动识别路程 / 计时器 / 速度...');
+  try {
+    await ocrInitOrThrow();
+    video.pause();
+    const dur = video.duration;
+    // 与同帧对比一致：8 帧均匀采样，覆盖 10%~90%，排除首尾 1 秒
+    const sampleTimes = [];
+    for (let i = 0; i < 8; i++) {
+      const t = Math.floor(dur * (0.1 + 0.8 * i / 7));
+      if (t > 1 && t < dur - 1) sampleTimes.push(t);
+    }
+    const candidates = [];
+    let blackFrames = 0;
+    for (let i = 0; i < sampleTimes.length; i++) {
+      setStatus(`正在自动识别... ${i + 1}/${sampleTimes.length}`);
+      const canvas = await ssSeekFrame(video, sampleTimes[i]);
+      if (!canvas) { blackFrames++; continue; } // 黑帧/seek 失败跳过
+      try {
+        const r = await window.HudAutoDetect.detect(canvas, c => ssPredictCanvas(c));
+        candidates.push(r);
+      } catch (e) {
+        console.warn('[HUD] 单帧识别失败，跳过:', e && e.message || e);
+      }
+    }
+    const mergedVideo = ssVoteRegions(candidates);
+    const gotTypes = Object.keys(mergedVideo);
+    if (!gotTypes.length) {
+      setStatus(`未识别到 HUD 数字（黑帧 ${blackFrames} 帧）`, 'var(--warning)');
+      return;
+    }
+    // 自动识别在视频原始画面上跑，输出是视频百分比；转成选择器百分比再保存/显示，
+    // 否则非 16:9 视频（如 1078×720）的框会偏到两侧黑边。
+    const merged = {};
+    for (const type of gotTypes) {
+      merged[type] = ssVideoRegionToSelector(video.videoWidth, video.videoHeight, mergedVideo[type]);
+    }
+    ssApplyAutoDetectedRegions(videoId, merged);
+    const name = { distance: '路程', timer: '计时器', speed: '速度' };
+    const missing = ['distance', 'timer', 'speed'].filter(t => !merged[t]);
+    if (missing.length) {
+      setStatus(`已识别 ${gotTypes.map(t => name[t]).join('、')}，未识别 ${missing.map(t => name[t]).join('、')}（请手动框选）`, 'var(--success)');
+    } else {
+      setStatus('自动识别完成', 'var(--success)');
+    }
+  } catch (e) {
+    setStatus('自动识别失败: ' + (e && e.message || e), 'var(--warning)');
+  } finally {
+    _ssAutoDetectBusyIds.delete(videoId);
+    // 还原用户原本的播放位置
+    if (oldTime) { try { video.currentTime = oldTime; } catch (_) {} }
+  }
+}
+
+/** 自动识别全部视频（并行，与同帧对比 autoDetectAll 一致） */
+async function ssAutoDetectAll() {
+  await Promise.all(ssState.videos.map(v => ssAutoDetectRegions(v.id)));
 }
 
 // ===== SpeedScope 拖拽框选 =====
@@ -3985,23 +4168,41 @@ async function ssAnalyzeVideos() {
   }
 }
 
-// ===== 公共 OCR 读取：把 16:9 选择器百分比区域映射到视频像素 =====
-function ssRegionToPixels(vw, vh, region) {
+// ===== 选择器(16:9) 与 视频画面(object-fit:contain) 的坐标互转 =====
+// 选择器容器固定 16:9、视频 contain 居中，两侧/上下有黑边。
+// ssState.regions 存的是「选择器百分比」（手动框选/框显示/OCR读取都用它）；
+// 而自动识别在视频原始画面上跑，输出的是「视频画面百分比」，必须转成选择器百分比，
+// 否则非 16:9 视频的框会偏到黑边上。
+function ssSelectorScale(vw, vh) {
   const SELECTOR_ASPECT = 16 / 9;
   const videoAspect = vw / vh;
-  let scaleX, scaleY, offsetX, offsetY;
   if (videoAspect > SELECTOR_ASPECT) {
-    scaleX = 1; scaleY = SELECTOR_ASPECT / videoAspect;
-    offsetX = 0; offsetY = (1 - scaleY) / 2;
-  } else {
-    scaleY = 1; scaleX = videoAspect / SELECTOR_ASPECT;
-    offsetX = (1 - scaleX) / 2; offsetY = 0;
+    // 视频更宽：上下黑边，视频高度占选择器的 SELECTOR_ASPECT/videoAspect
+    return { scaleX: 1, scaleY: SELECTOR_ASPECT / videoAspect, offsetX: 0, offsetY: (1 - SELECTOR_ASPECT / videoAspect) / 2 };
   }
+  // 视频更高/更窄：左右黑边，视频宽度占选择器的 videoAspect/SELECTOR_ASPECT
+  return { scaleY: 1, scaleX: videoAspect / SELECTOR_ASPECT, offsetX: (1 - videoAspect / SELECTOR_ASPECT) / 2, offsetY: 0 };
+}
+
+// 选择器百分比 → 视频像素（OCR 裁剪读取用）
+function ssRegionToPixels(vw, vh, region) {
+  const { scaleX, scaleY, offsetX, offsetY } = ssSelectorScale(vw, vh);
   const rx = Math.max(0, Math.min((region.x / 100 - offsetX) / scaleX * vw, vw));
   const ry = Math.max(0, Math.min((region.y / 100 - offsetY) / scaleY * vh, vh));
   const rw = Math.max(1, Math.min((region.w / 100) / scaleX * vw, vw - rx));
   const rh = Math.max(1, Math.min((region.h / 100) / scaleY * vh, vh - ry));
   return { rx, ry, rw, rh };
+}
+
+// 视频画面百分比 → 选择器百分比（自动识别输出用；与 ssRegionToPixels 严格互逆）
+function ssVideoRegionToSelector(vw, vh, region) {
+  const { scaleX, scaleY, offsetX, offsetY } = ssSelectorScale(vw, vh);
+  return {
+    x: +((region.x / 100 * scaleX + offsetX) * 100).toFixed(1),
+    y: +((region.y / 100 * scaleY + offsetY) * 100).toFixed(1),
+    w: +(region.w / 100 * scaleX * 100).toFixed(1),
+    h: +(region.h / 100 * scaleY * 100).toFixed(1)
+  };
 }
 
 // 截取指定区域的缩略图（返回 dataURL，用于 OCR 纠错面板展示）
