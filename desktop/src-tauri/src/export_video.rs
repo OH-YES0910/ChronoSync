@@ -882,6 +882,9 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
         .ok_or_else(|| "无法获取下载目录".to_string())?;
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(&safe);
+    // 先下到 .part 临时文件，完整下载后再改名；避免中途失败留下半成品被 check_downloaded 误认
+    let part = dir.join(format!("{}.part", safe));
+    let _ = std::fs::remove_file(&part);
 
     let resp = ureq::get(&url)
         .timeout(std::time::Duration::from_secs(30))
@@ -892,7 +895,7 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
         .unwrap_or(0);
 
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&path).map_err(|e| format!("创建文件失败: {}", e))?;
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("创建文件失败: {}", e))?;
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
@@ -915,10 +918,14 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
         }
     }
     file.flush().map_err(|e| format!("刷新失败: {}", e))?;
+    drop(file);
     if downloaded < 1024 {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&part);
         return Err("下载文件过小，疑似失败".to_string());
     }
+    // 完整下载后才改名为正式文件，check_downloaded 只认正式名
+    let _ = std::fs::remove_file(&path);
+    std::fs::rename(&part, &path).map_err(|e| format!("保存文件失败: {}", e))?;
     // 发送 100% 完成事件
     let _ = app.emit("cs://download-progress", serde_json::json!({
         "pct": 100,
@@ -926,6 +933,25 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
         "total": total
     }));
     Ok(path.to_string_lossy().to_string())
+}
+
+/// 检查更新包是否已下载过：下载目录里存在同名文件且大小合理，直接复用，避免重复下载。
+/// 返回已存在的文件路径，或 None（需要重新下载）。
+#[tauri::command]
+pub fn check_downloaded(file_name: String) -> Option<String> {
+    let safe: String = file_name.chars()
+        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if safe.is_empty() { return None; }
+    let dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Downloads")))
+        .or_else(|| dirs::home_dir())?;
+    let path = dir.join(&safe);
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() >= 1024 => Some(path.to_string_lossy().to_string()),
+        _ => None,
+    }
 }
 
 /// 退出应用（安装更新前调用，避免文件被占用）。

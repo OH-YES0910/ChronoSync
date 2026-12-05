@@ -126,11 +126,14 @@ class NativeBridge(private val context: Context) {
                 if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
                 val total = conn.contentLength.toLong().coerceAtLeast(0)
                 val file = File(context.cacheDir, "update_$safe")
+                // 先下到 .part，完整下载后再改名；避免中途失败留下半成品被误认已下载
+                val part = File(context.cacheDir, "update_$safe.part")
+                if (part.exists()) part.delete()
                 val buf = ByteArray(64 * 1024)
                 var downloaded = 0L
                 var lastEmit = 0L
                 conn.inputStream.use { input ->
-                    java.io.FileOutputStream(file, false).use { out ->
+                    java.io.FileOutputStream(part, false).use { out ->
                         while (true) {
                             val n = input.read(buf)
                             if (n <= 0) break
@@ -148,7 +151,13 @@ class NativeBridge(private val context: Context) {
                     }
                 }
                 conn.disconnect()
-                if (downloaded < 1024) throw IllegalStateException("下载文件过小")
+                if (downloaded < 1024) {
+                    part.delete()
+                    throw IllegalStateException("下载文件过小")
+                }
+                // 完整下载后才改名，checkUpdateDownloaded 只认正式名
+                if (file.exists()) file.delete()
+                if (!part.renameTo(file)) throw IllegalStateException("保存更新包失败")
                 val done = JSONObject().put("stage", "done").put("path", file.absolutePath)
                 evaluator?.invoke("window.__onUpdateDownload && window.__onUpdateDownload($done)")
             } catch (e: Throwable) {
@@ -158,6 +167,24 @@ class NativeBridge(private val context: Context) {
             }
         }
         return true
+    }
+
+    /**
+     * 检查更新包是否已下载过：缓存目录里存在同名文件且大小合理，
+     * 直接复用其路径，避免每次重开应用重复下载。返回空串表示需要重新下载。
+     */
+    @JavascriptInterface
+    fun checkUpdateDownloaded(name: String): String {
+        return try {
+            val safe = name.map { c ->
+                if (c.isLetterOrDigit() || c == '.' || c == '-' || c == '_') c else '_'
+            }.joinToString("")
+            if (safe.isEmpty()) return ""
+            val file = File(context.cacheDir, "update_$safe")
+            if (file.isFile && file.length() >= 1024) file.absolutePath else ""
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     /** 安装更新包：把缓存 APK 注册到 Downloads 并用系统安装器打开；成功返回 true */

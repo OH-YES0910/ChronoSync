@@ -194,9 +194,30 @@
     }
   }
 
+  // 检查本地是否已有同名更新包（下载过但未安装时直接复用，避免重复下载）
+  async function checkDownloaded(name) {
+    try {
+      if (isTauri() && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+        const path = await window.__TAURI__.core.invoke('check_downloaded', { fileName: name, file_name: name });
+        return path || '';
+      }
+      if (isAndroid() && window.NativeBridge && typeof window.NativeBridge.checkUpdateDownloaded === 'function') {
+        return window.NativeBridge.checkUpdateDownloaded(name) || '';
+      }
+    } catch (_) {}
+    return '';
+  }
+
   // 下载安装包（优先 Gitee 源，失败回退 GitHub），返回本地路径
-  async function downloadUpdate(info, onProgress) {
+  // onCached(path)：命中本地已下载文件时回调，用于跳过进度直接进安装态
+  async function downloadUpdate(info, onProgress, onCached) {
     const name = fileNameFromUrl(downloadUrl(info) || 'ChronoSync-update');
+    // 已下载过（但没点安装）直接复用，不重复下载
+    const cached = await checkDownloaded(name);
+    if (cached) {
+      if (typeof onCached === 'function') onCached(cached);
+      return cached;
+    }
     const errors = [];
     for (const useBackup of [false, true]) {
       const url = downloadUrl(info, useBackup);
@@ -288,6 +309,39 @@
       btnOk.disabled = true;
       btnLater.disabled = true;
       btnSkip.disabled = true;
+      let cached = false;
+      const enterInstallState = (path) => {
+        barFill.style.width = '100%';
+        pctText.textContent = cached ? '更新包已下载，可直接安装' : '下载完成';
+        btnOk.textContent = '安装';
+        btnOk.classList.add('cs-update-install');
+        btnOk.disabled = false;
+        if (cached) barWrap.style.display = 'none';
+      };
+      // 先查本地是否已有该版本更新包；有则完全跳过下载和进度条
+      const name0 = fileNameFromUrl(downloadUrl(info) || 'ChronoSync-update');
+      const existing = await checkDownloaded(name0);
+      if (existing) {
+        cached = true;
+        const path = existing;
+        enterInstallState(path);
+        btnOk.onclick = async () => {
+          btnOk.disabled = true;
+          btnOk.textContent = '正在安装…';
+          const ok = await installUpdate(path || '');
+          if (ok) {
+            result.style.display = 'block';
+            result.textContent = '已启动安装，请按系统提示完成。';
+            if (isTauri()) setTimeout(() => { try { window.__TAURI__.core.invoke('exit_app'); } catch (_) {} }, 800);
+          } else {
+            result.style.display = 'block';
+            result.textContent = isNative() ? '无法自动安装，安装包已保存，请手动打开安装。' : '浏览器环境无法自动安装，安装包已保存到下载目录。';
+            btnOk.disabled = false;
+            btnOk.textContent = '安装';
+          }
+        };
+        return;
+      }
       btnOk.textContent = '正在下载…';
       barWrap.style.display = 'block';
       barFill.style.width = '0%';
@@ -297,11 +351,7 @@
           barFill.style.width = pct + '%';
           pctText.textContent = '正在下载 ' + pct + '%';
         });
-        barFill.style.width = '100%';
-        pctText.textContent = '下载完成';
-        btnOk.textContent = '安装';
-        btnOk.classList.add('cs-update-install');
-        btnOk.disabled = false;
+        enterInstallState(path);
         btnOk.onclick = async () => {
           btnOk.disabled = true;
           btnOk.textContent = '正在安装…';
