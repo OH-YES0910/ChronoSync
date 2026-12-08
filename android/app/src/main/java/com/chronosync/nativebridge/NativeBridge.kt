@@ -390,6 +390,24 @@ class NativeBridge(private val context: Context) {
     fun getSpeedFramesDir(): String = speedFramesDir().absolutePath
 
     /**
+     * 读取抽出的速度帧为 data URL。Android WebView 以 https 源加载页面，
+     * 禁止 file:// 图片，OCR 用 file:// src 会全部加载失败 → 速度曲线显示「暂无速度数据」。
+     * 只接受纯文件名（禁止路径穿越），返回 data:image/jpeg;base64,...，失败返回空串。
+     */
+    @JavascriptInterface
+    fun readSpeedFrameBase64(name: String): String {
+        return try {
+            if (name.isEmpty() || name.contains('/') || name.contains('\\') || name.contains("..")) return ""
+            val file = File(speedFramesDir(), name)
+            if (!file.isFile) return ""
+            val b64 = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
      * 异步批量抽帧（对齐 exportVideoAsync 模式，取代旧的同步版本）：
      * 立即返回 true；进度/结果经 evaluateJavascript 回调 window.__onNativeExtract：
      * {"jobId":n,"stage":"progress","pct":p} / {"jobId":n,"stage":"done"} / {"stage":"error","error":str}

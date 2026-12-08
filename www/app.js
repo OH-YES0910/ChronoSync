@@ -4026,8 +4026,63 @@ async function ssAnalyzeVideos() {
     if (ssProgressLabel) ssProgressLabel.style.display = 'none';
   };
 
+  /**
+   * 从 MP4 文件元数据精确读取 fps（首选）。
+   * mp4box 解析 moov 的 videoTracks[0]：fps = nb_samples / (duration / timescale)。
+   * 不依赖视频播放/帧回调 —— 后台标签页或隐藏播放时帧回调稀疏，
+   * 用 requestVideoFrameCallback 的 mediaTime 差值会算出 1fps 这种失真值。
+   * 实测：90fps 视频元数据读出 89.88/90，与 ffprobe 一致。
+   */
+  async function detectFpsFromMetadata(v) {
+    if (typeof MP4Box === 'undefined') return 0;
+    // mp4box 需要 Blob/ArrayBuffer；v.file 是上传的 File 对象，原生路径则 fetch blob url
+    let blob = v.file;
+    if (!blob && v.url) {
+      try { blob = await (await fetch(v.url)).blob(); } catch (_) { return 0; }
+    }
+    if (!blob || (blob.size || 0) < 1024) return 0;
+    let mp4 = null;
+    try {
+      mp4 = MP4Box.createFile();
+      let info = null, err = null;
+      mp4.onReady = i => { info = i; };
+      mp4.onError = e => { err = e; };
+      // 只喂前面一段（moov 在头部时足够）；失败再整文件喂一次（moov 在尾部）
+      const CHUNK = 4 * 1024 * 1024;
+      const feed = async (limit) => {
+        for (let off = 0; off < limit; off += CHUNK) {
+          const ab = await blob.slice(off, Math.min(off + CHUNK, limit)).arrayBuffer();
+          ab.fileStart = off;
+          mp4.appendBuffer(ab);
+        }
+        mp4.flush();
+      };
+      await feed(Math.min(blob.size, 4 * CHUNK));
+      if (!info && !err && blob.size > 4 * CHUNK) await feed(blob.size);
+      if (err || !info || !info.videoTracks || !info.videoTracks.length) return 0;
+      const vt = info.videoTracks[0];
+      const nb = vt.nb_samples || 0;
+      const dur = vt.duration || 0, ts = vt.timescale || 0;
+      if (!nb || !dur || !ts) return 0;
+      const fps = nb / (dur / ts);
+      return (fps >= 1 && fps <= 240) ? Math.round(fps * 100) / 100 : 0;
+    } catch (_) {
+      return 0;
+    } finally {
+      try { if (mp4) mp4.releaseUsedBytes && mp4.releaseUsedBytes(); } catch (_) {}
+    }
+  }
+
   async function detectFps(v) {
     if (v.fps && v.fps > 1) return v.fps;
+    // 首选：MP4 元数据精确读取（毫秒级、无播放依赖）
+    const metaFps = await detectFpsFromMetadata(v);
+    if (metaFps > 0) {
+      v.fps = metaFps;
+      console.log(`[SpeedScope] detectFps: ${v.name} = ${metaFps}fps (metadata)`);
+      return metaFps;
+    }
+    // 兜底：播放帧回调（非 MP4 / 元数据缺失时）
     const tmp = document.createElement('video');
     tmp.src = v.url;
     tmp.muted = true;
@@ -4056,7 +4111,10 @@ async function ssAnalyzeVideos() {
             const diffs = times.slice(1).map((time, index) => time - times[index]).filter((diff) => diff > .001);
             diffs.sort((a, b) => a - b);
             const median = diffs[Math.floor(diffs.length / 2)];
-            resolve(median ? Math.min(240, Math.max(1, 1 / median)) : 30);
+            // 帧回调不足（后台/隐藏播放时 2.2 秒只来 1-2 帧）时 mediaTime 差值不可信。
+            // 只有采到足够帧才采用，否则回退 30。主路径已用 MP4 元数据，这里只是兜底。
+            const detected = median ? 1 / median : 0;
+            resolve((times.length >= 4 && detected >= 1 && detected <= 240) ? Math.round(detected) : 30);
           };
           const sample = (_now, metadata) => {
             if (settled) return;
@@ -5285,7 +5343,16 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
             const im = new Image();
             im.onload = () => resolve(im);
             im.onerror = () => reject(new Error(`Image load failed: ${framePath}`));
-            im.src = (isAndroid && framePath.startsWith('/')) ? 'file://' + framePath : framePath;
+            if (isAndroid) {
+              // Android WebView 页面是 https 源，禁止加载 file:// 图片（会把所有帧判为 OCR 失败 →
+              // 速度曲线「暂无速度数据」）。改由原生桥把抽出的 JPEG 读成 data URL 加载。
+              const dataUrl = (window.NativeBridge && typeof window.NativeBridge.readSpeedFrameBase64 === 'function')
+                ? window.NativeBridge.readSpeedFrameBase64(frameName) : '';
+              if (!dataUrl) { reject(new Error(`Image load failed: ${framePath}`)); return; }
+              im.src = dataUrl;
+            } else {
+              im.src = framePath;
+            }
           });
 
           const timerResult = await ssOcrReadRegionFromImage(img, regions.timer, 'timer', v);
@@ -5573,18 +5640,19 @@ function ssExtractSpeedValue(raw) {
   const digits = raw.replace(/[^0-9]/g, '');
   if (!digits) return null;
 
-  // 1-3位数字：直接使用（Asphalt9 仪表上限 600 km/h，低值常见 30 以上）
+  // 1-3位数字：直接使用。下限放到 1 —— 起步/急弯/撞车后速度可能低于 30，
+  // 旧版把 <30 判为无效会让这些帧被丢弃，整段低速时甚至出现「暂无速度数据」。
   if (digits.length <= 3) {
     const v = parseInt(digits);
-    return (v >= 30 && v <= 600) ? String(v) : null;
+    return (v >= 1 && v <= 600) ? String(v) : null;
   }
 
   // 4位以上：OCR把字母误读为数字，用滑动窗口找最佳3位数
-  // Asphalt9 仪表速度范围：60-600 km/h
+  // Asphalt9 仪表速度范围：1-600 km/h（低速同上也需保留）
   const candidates3 = [];
   for (let i = 0; i <= digits.length - 3; i++) {
     const val = parseInt(digits.slice(i, i + 3));
-    if (val >= 60 && val <= 600) candidates3.push(val);
+    if (val >= 1 && val <= 600) candidates3.push(val);
   }
 
   // 优先选择最接近典型速度范围(100-350)的候选值
@@ -5602,7 +5670,7 @@ function ssExtractSpeedValue(raw) {
   let bestDist2 = Infinity;
   for (let i = 0; i <= digits.length - 2; i++) {
     const val = parseInt(digits.slice(i, i + 2));
-    if (val >= 60 && val <= 400) {
+    if (val >= 1 && val <= 400) {
       const dist = Math.abs(val - 225);
       if (dist < bestDist2) { bestDist2 = dist; best2 = val; }
     }
