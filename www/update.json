@@ -1,21 +1,20 @@
 {
-  "version": "2.0.5",
-  "versionCode": 9,
-  "date": "2026-12-05",
+  "version": "2.0.6",
+  "versionCode": 10,
+  "date": "2026-12-09",
   "changelog": [
-    "片段对比新增 HUD 区域自动识别：一键识别路程/计时器/速度，抽帧与按钮样式与同帧对比一致",
-    "修复自动识别框偏到视频黑边：按视频原始比例做坐标转换",
-    "修复路程框把「排名 1/1」框入导致百分比读数错误",
-    "修复部分旧安卓设备 OCR 初始化报 structuredClone is not defined"
+    "修复安卓端生成速度曲线时显示「暂无速度数据」的问题",
+    "修复低速帧（低于 30km/h）被误判无效、起步与弯道数据丢失",
+    "帧率检测改为读取视频元数据，更准确（含 2.0.5 全部改进）"
   ],
   "files": {
     "gitee": {
-      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-windows-x64-setup.exe",
-      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-android-arm64.apk"
+      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-windows-x64-setup.exe",
+      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-android-arm64.apk"
     },
     "github": {
-      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-windows-x64-setup.exe",
-      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.5/ChronoSync-2.0.5-android-arm64.apk"
+      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-windows-x64-setup.exe",
+      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-android-arm64.apk"
     }
   }
 }
