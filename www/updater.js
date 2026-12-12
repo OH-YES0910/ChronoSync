@@ -8,7 +8,7 @@
     'https://gitee.com/harry09217891/ChronoSync/raw/main/www/update.json',
     'https://oh-yes0910.github.io/ChronoSync/update.json'
   ];
-  const CURRENT_VERSION = '2.0.6'; // 兜底版本号（网页端使用）
+  const CURRENT_VERSION = '2.1.0'; // 兜底版本号（网页端使用）
   const KEY_SKIP = 'csUpdateSkipVersion';
   const KEY_LAST_CHECK = 'csUpdateLastCheck';
   const CHECK_INTERVAL = 6 * 60 * 60 * 1000; // 每 6 小时最多自动检查一次
@@ -31,11 +31,9 @@
         if (v) { runtimeVersion = String(v); return Promise.resolve(runtimeVersion); }
       } catch (_) {}
     }
-    if (isTauri() && window.__TAURI__.app && typeof window.__TAURI__.app.getVersion === 'function') {
-      return window.__TAURI__.app.getVersion()
-        .then(v => { runtimeVersion = String(v || CURRENT_VERSION); return runtimeVersion; })
-        .catch(() => { runtimeVersion = CURRENT_VERSION; return runtimeVersion; });
-    }
+    // 桌面端不读 Tauri 的 app.getVersion()：Cargo.toml 的 crate 版本（1.0.0）与
+    // 对外发布版本号（2.1.0，见 CURRENT_VERSION / update.json）不是一回事，
+    // 直接读会让每次启动都误判为「有新版本」。发布版本号以本常量为准统一维护。
     runtimeVersion = CURRENT_VERSION;
     return Promise.resolve(runtimeVersion);
   }
@@ -68,16 +66,25 @@
     if (isAndroid() && typeof window.NativeBridge.httpGetAsync === 'function') {
       return new Promise(resolve => {
         const prev = window.__onHttpGet;
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          window.__onHttpGet = prev;
+          resolve(value);
+        };
+        // 原生回调丢失/超时时不能让整个更新检查永久挂起
+        const timer = setTimeout(() => finish(null), 20000);
         window.__onHttpGet = (p) => {
           if (!p || p.id !== 'manifest') return;
-          window.__onHttpGet = prev;
           const text = p.text;
           if (typeof text === 'string' && text && text.charAt(0) !== '!') {
-            try { resolve(JSON.parse(text)); } catch (_) { resolve(null); }
-          } else { resolve(null); }
+            try { finish(JSON.parse(text)); } catch (_) { finish(null); }
+          } else { finish(null); }
         };
         try { window.NativeBridge.httpGetAsync(url, 'manifest'); }
-        catch (_) { window.__onHttpGet = prev; resolve(null); }
+        catch (_) { finish(null); }
       });
     }
     return (async () => {
@@ -144,21 +151,23 @@
   function downloadAndroid(url, name, onProgress) {
     return new Promise((resolve, reject) => {
       const prev = window.__onUpdateDownload;
+      let settled = false;
+      const cleanup = () => { clearTimeout(timer); window.__onUpdateDownload = prev; };
+      const finishOk = (path) => { if (settled) return; settled = true; cleanup(); resolve(path); };
+      const finishErr = (err) => { if (settled) return; settled = true; cleanup(); reject(err); };
+      // 原生下载回调丢失时给一个兜底超时（大包可能较慢，取 10 分钟）
+      const timer = setTimeout(() => finishErr('下载超时，请重试'), 10 * 60 * 1000);
       window.__onUpdateDownload = (p) => {
         if (!p) return;
         if (p.stage === 'progress') onProgress(p.pct || 0);
-        else if (p.stage === 'done') { window.__onUpdateDownload = prev; resolve(p.path); }
-        else if (p.stage === 'error') { window.__onUpdateDownload = prev; reject(p.error || '下载失败'); }
+        else if (p.stage === 'done') finishOk(p.path);
+        else if (p.stage === 'error') finishErr(p.error || '下载失败');
       };
       try {
         const ok = window.NativeBridge.downloadUpdateAsync(url, name);
-        if (ok === false) {
-          window.__onUpdateDownload = prev;
-          reject('无法开始下载');
-        }
+        if (ok === false) finishErr('无法开始下载');
       } catch (e) {
-        window.__onUpdateDownload = prev;
-        reject(String(e));
+        finishErr(String(e));
       }
     });
   }
@@ -375,7 +384,8 @@
       } catch (e) {
         barWrap.style.display = 'none';
         result.style.display = 'block';
-        result.textContent = '下载失败：' + escapeHtml(String(e && e.message || e)) + '，请检查网络后重试。';
+        // textContent 不做实体解析，不能再套 escapeHtml，否则会显示成 &amp;amp;
+        result.textContent = '下载失败：' + String(e && e.message || e) + '，请检查网络后重试。';
         btnOk.disabled = false;
         btnOk.textContent = '重试下载';
       }

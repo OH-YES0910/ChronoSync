@@ -51,7 +51,7 @@
       <header class="home-header">
         <div class="home-brand">
           <span class="brand-icon" aria-hidden="true"><img class="brand-icon-img" src="./app-icon.png" alt=""></span>
-          <h1>ChronoSync<span class="version-tag" id="csVersionTag" title="点击检查更新" onclick="csCheckUpdate()">v2.0 · 检查更新</span></h1>
+          <h1>ChronoSync<button type="button" class="version-tag" id="csVersionTag" title="点击检查更新" onclick="csCheckUpdate()">v2.1 · 检查更新</button></h1>
         </div>
       </header>
 
@@ -160,6 +160,50 @@
           <div id="analysisResult" role="region" aria-label="分析结果" aria-live="polite"></div>
           
           <div id="comparisonArea" role="region" aria-label="对比区域"></div>
+
+          <!-- 速度曲线（与片段对比一致：单位/采样率/生成/导出） -->
+          <div class="ss-scan-settings" id="csScanSettings">
+            <span class="ss-settings-label">扫描设置</span>
+            <div class="ss-unit-inline">
+              <span class="ss-unit-label">单位</span>
+              <button class="ss-unit-inline-btn active" data-unit="kmh" onclick="csSetSpeedUnit('kmh')">KM/H</button>
+              <button class="ss-unit-inline-btn" data-unit="mph" onclick="csSetSpeedUnit('mph')">MPH</button>
+            </div>
+            <div class="ss-sample-inline">
+              <label for="csSampleRate">采样</label>
+              <input type="range" id="csSampleRate" min="1" max="60" value="15" step="1">
+              <span id="csSampleRateVal">每15帧</span>
+            </div>
+          </div>
+
+          <div class="ss-export-btns" id="csGenCurveWrap">
+            <button class="btn btn-primary" id="csGenCurveBtn" onclick="csGenerateSpeedCurve()"><svg class="icon"><use href="#i-chart"/></svg><span>生成速度曲线</span></button>
+          </div>
+
+          <div class="ss-chart-container hidden" id="csChartContainer" role="region" aria-label="速度曲线图表">
+            <div id="csSpeedCurveProgress" class="hidden" style="margin-bottom:0.75rem;">
+              <div class="progress-container">
+                <div class="progress-label" id="csSpeedCurveLabel">正在生成速度曲线...</div>
+                <div class="progress-bar-track">
+                  <div class="progress-bar-fill" id="csSpeedCurveFill" style="width:0%" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+                </div>
+              </div>
+            </div>
+            <div class="ss-chart-header">
+              <h3>速度曲线（全片）</h3>
+              <div class="ss-chart-legend" id="csChartLegend" role="img" aria-label="图表图例"></div>
+            </div>
+            <div class="ss-chart-row">
+              <div class="ss-chart-main">
+                <canvas id="csSpeedChart" aria-label="速度曲线图表"></canvas>
+                <div class="ss-chart-export-btns" id="csChartExportBtns">
+                  <button class="btn btn-secondary ss-export-btn" id="csExportTableBtn" disabled onclick="csExportCSV()" title="导出为表格格式（CSV）"><svg class="icon"><use href="#i-table"/></svg><span>导出表格</span></button>
+                  <button class="btn btn-secondary ss-export-btn" id="csExportChartBtn" disabled onclick="csExportSVG()" title="导出为图表格式（SVG）"><svg class="icon"><use href="#i-chart"/></svg><span>导出图表</span></button>
+                  <button class="btn btn-secondary ss-export-btn" id="csExportImageBtn" disabled onclick="csExportPNG()" title="导出为图片格式（PNG）"><svg class="icon"><use href="#i-image"/></svg><span>导出图片</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
       </main>
     </div>

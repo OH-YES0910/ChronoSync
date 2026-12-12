@@ -501,6 +501,8 @@ fn measure_avg_luma(ff: &PathBuf, out: &PathBuf, at_sec: f64) -> Option<f64> {
 /// 终止正在进行的导出：前端看门狗（30 秒无进度回调）超时时调用，对齐安卓 cancelExport
 #[tauri::command]
 pub fn cancel_export() -> Result<(), String> {
+    // 始终置标志：覆盖「子进程已被前端线程 take 走、正在等待退出」的窗口期（此时 CHILD 为 None）。
+    // 跨任务污染由 ffmpeg_export 入口的 EXPORT_CANCELLED.store(false) 兜底——每次新导出都会重置。
     EXPORT_CANCELLED.store(true, Ordering::SeqCst);
     if let Some(mut c) = export_child_lock().take() {
         let _ = c.kill();
@@ -511,9 +513,13 @@ pub fn cancel_export() -> Result<(), String> {
 // ===== FFmpeg 帧提取（速度曲线扫描用）=====
 
 fn speed_frames_dir() -> PathBuf {
+    // 与 history_root() 一样放在 $APPLOCALDATA 下，这样 asset 协议 scope
+    // $APPLOCALDATA/speed_frames/** 能覆盖，前端 convertFileSrc 才能加载抽帧图片。
+    // 旧版本曾放在 ChronoSyncNative/speed_frames（$APPLOCALDATA 的兄弟目录），
+    // 不在 asset scope 内，导致桌面端速度曲线图片全部加载失败。
     let dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ChronoSyncNative")
+        .join("com.chronosync.native")
         .join("speed_frames");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -657,8 +663,8 @@ fn cleanup_prefix_files(out_dir: &PathBuf, prefix: &str) {
 /// 3. scale 到 ≤960px 宽：OCR 裁剪区域最大 300px 宽，足够用，
 ///    编码/解码成本随像素数下降
 /// 返回 "ok" 或错误信息。
-#[tauri::command]
-pub fn extract_speed_frames_batch(
+// 同步实现放在工作线程执行，避免批量 ffmpeg 抽帧 freezing UI（进度条不动、窗口无响应）
+fn extract_speed_frames_batch_impl(
     app: tauri::AppHandle,
     video_path: String,
     timestamps: Vec<f64>,
@@ -772,6 +778,22 @@ pub fn extract_speed_frames_batch(
     extract_speed_frames_fallback(&ffmpeg, &video_path, &timestamps, &prefix, &out_dir)
 }
 
+/// 批量抽帧（异步包装）：把同步 ffmpeg 循环放到线程池，UI 保持响应。
+#[tauri::command]
+pub async fn extract_speed_frames_batch(
+    app: tauri::AppHandle,
+    video_path: String,
+    timestamps: Vec<f64>,
+    prefix: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        extract_speed_frames_batch_impl(app, video_path, timestamps, prefix)
+    })
+    .await
+    .map_err(|e| format!("抽帧线程失败: {e}"))?
+}
+
+
 /// 统计输出文件数量
 fn count_output_files(out_dir: &PathBuf, prefix: &str) -> usize {
     std::fs::read_dir(out_dir)
@@ -864,8 +886,8 @@ pub fn open_external(url: String) -> Result<(), String> {
 
 /// 下载更新包到下载目录（原生流式下载，实时上报进度：cs://download-progress）。
 /// 返回保存路径；下载完成后由前端调用 install_update 触发安装。
-#[tauri::command]
-pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> Result<String, String> {
+// 同步下载实现放到工作线程，避免阻塞 UI
+fn download_file_impl(app: tauri::AppHandle, url: String, file_name: String) -> Result<String, String> {
     use std::io::Read as _;
 
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -935,6 +957,15 @@ pub fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> R
     Ok(path.to_string_lossy().to_string())
 }
 
+/// 下载更新包（异步包装）：同步 HTTP 读写放到线程池，UI 进度正常刷新。
+#[tauri::command]
+pub async fn download_file(app: tauri::AppHandle, url: String, file_name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || download_file_impl(app, url, file_name))
+        .await
+        .map_err(|e| format!("下载线程失败: {e}"))?
+}
+
+
 /// 检查更新包是否已下载过：下载目录里存在同名文件且大小合理，直接复用，避免重复下载。
 /// 返回已存在的文件路径，或 None（需要重新下载）。
 #[tauri::command]
@@ -989,6 +1020,16 @@ fn history_root() -> PathBuf {
         .join("history")
 }
 
+/// 净化历史记录 id：只允许字母数字/下划线/连字符，防目录穿越。
+/// save/load/delete 统一使用，避免 id 含 ../ 时删到历史目录之外。
+fn safe_history_id(id: &str) -> Result<String, String> {
+    let safe: String = id.chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if safe.is_empty() { return Err("无效的记录 id".to_string()); }
+    Ok(safe)
+}
+
 fn dir_size(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1002,12 +1043,9 @@ fn dir_size(dir: &std::path::Path) -> u64 {
 }
 
 /// 保存一条历史记录：id 由前端生成，视频按顺序复制进任务目录。
-#[tauri::command]
-pub fn save_history(id: String, meta_json: String, src_paths: Vec<String>) -> Result<String, String> {
-    let safe_id: String = id.chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
-    if safe_id.is_empty() { return Err("无效的记录 id".to_string()); }
+// 同步存档实现放到工作线程，避免复制大视频时卡死 UI
+fn save_history_impl(id: String, meta_json: String, src_paths: Vec<String>) -> Result<String, String> {
+    let safe_id = safe_history_id(&id)?;
     let dir = history_root().join(&safe_id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {}", e))?;
     for (i, src) in src_paths.iter().enumerate() {
@@ -1021,6 +1059,15 @@ pub fn save_history(id: String, meta_json: String, src_paths: Vec<String>) -> Re
     std::fs::write(dir.join("meta.json"), meta_json).map_err(|e| format!("写入记录失败: {}", e))?;
     Ok(safe_id)
 }
+
+/// 保存历史记录（异步包装）：大视频复制放到线程池。
+#[tauri::command]
+pub async fn save_history(id: String, meta_json: String, src_paths: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save_history_impl(id, meta_json, src_paths))
+        .await
+        .map_err(|e| format!("存档线程失败: {e}"))?
+}
+
 
 /// 列出历史记录摘要（按时间倒序）。
 #[tauri::command]
@@ -1059,7 +1106,7 @@ pub fn list_history() -> Result<Vec<serde_json::Value>, String> {
 /// 读取一条历史记录的完整 meta（含视频绝对路径）。
 #[tauri::command]
 pub fn load_history(id: String) -> Result<String, String> {
-    let dir = history_root().join(&id);
+    let dir = history_root().join(safe_history_id(&id)?);
     let meta_path = dir.join("meta.json");
     let raw = std::fs::read_to_string(&meta_path).map_err(|e| format!("读取记录失败: {}", e))?;
     let mut v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("解析记录失败: {}", e))?;
@@ -1078,7 +1125,7 @@ pub fn load_history(id: String) -> Result<String, String> {
 /// 删除一条历史记录（含目录内视频）。
 #[tauri::command]
 pub fn delete_history(id: String) -> Result<bool, String> {
-    let dir = history_root().join(&id);
+    let dir = history_root().join(safe_history_id(&id)?);
     if !dir.exists() { return Ok(false); }
     std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败: {}", e))?;
     Ok(true)

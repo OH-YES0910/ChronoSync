@@ -10,13 +10,17 @@
 
   // 检测框四点 → 轴对齐外接矩形（相对画面的百分比）
   function polyToRect(poly, vw, vh) {
+    // OCR 偶发返回畸形 poly（空数组/非数值坐标），直接算会得 NaN/Infinity，污染分类
+    if (!Array.isArray(poly) || !poly.length) return null;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const p of poly) {
-      const x = Array.isArray(p) ? p[0] : p.x;
-      const y = Array.isArray(p) ? p[1] : p.y;
+      const x = Number(Array.isArray(p) ? p[0] : p && p.x);
+      const y = Number(Array.isArray(p) ? p[1] : p && p.y);
+      if (!isFinite(x) || !isFinite(y)) continue;
       if (x < x0) x0 = x; if (x > x1) x1 = x;
       if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
+    if (!isFinite(x0) || !isFinite(y0)) return null;
     return {
       x: x0 / vw * 100, y: y0 / vh * 100,
       w: (x1 - x0) / vw * 100, h: (y1 - y0) / vh * 100,
@@ -42,9 +46,11 @@
    * @returns {{distance?, timer?, speed?}} 各类型的百分比区域，未识别到的类型缺省
    */
   function classify(items, vw, vh) {
-    const boxes = (items || []).map(it => Object.assign(polyToRect(it.poly, vw, vh), {
-      text: compact(it.text), score: it.score
-    })).filter(b => b.w > 0.3 && b.h > 0.3 && b.w < 60 && b.h < 40);
+    const boxes = (items || []).map(it => {
+      const rect = polyToRect(it.poly, vw, vh);
+      if (!rect) return null;
+      return Object.assign(rect, { text: compact(it.text), score: it.score });
+    }).filter(b => b && b.w > 0.3 && b.h > 0.3 && b.w < 60 && b.h < 40);
 
     // 忽略低置信度的杂散检测结果（噪声框），避免误归类
     const solid = boxes.filter(b => (b.score == null || b.score >= 0.5));
@@ -160,7 +166,8 @@
 
     if (onProgress) onProgress('detect', '正在检测画面文字…');
     const results = await predict(canvas);
-    const items = (results && results[0] && results[0].items) || [];
+    const rawItems = results && results[0] && results[0].items;
+    const items = Array.isArray(rawItems) ? rawItems : [];
     if (onProgress) onProgress('classify', `检测到 ${items.length} 个文字框`);
 
     const found = classify(items, dw, dh);

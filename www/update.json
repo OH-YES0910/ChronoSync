@@ -1,20 +1,24 @@
 {
-  "version": "2.0.6",
-  "versionCode": 10,
-  "date": "2026-12-09",
+  "version": "2.1.0",
+  "versionCode": 11,
+  "date": "2026-12-12",
   "changelog": [
-    "修复安卓端生成速度曲线时显示「暂无速度数据」的问题",
-    "修复低速帧（低于 30km/h）被误判无效、起步与弯道数据丢失",
-    "帧率检测改为读取视频元数据，更准确（含 2.0.5 全部改进）"
+    "新增历史记录「打开恢复」：原视频删除后仍可从应用内副本回放、对比（同帧/片段）",
+    "历史恢复完整还原框选、识别数据、偏移、速度曲线与单位",
+    "同帧对比速度曲线：修复单位切换崩溃、图表交互串到片段对比、SVG 导出用错数据",
+    "同帧对比自动对齐更准：全局参考点、9 点采样、seek 落点校验，误差约 4ms",
+    "修复纯网页端导出被误取消、桌面速度曲线图片加载失败、界面卡死等问题",
+    "修复更新检查与下载卡死、桌面版本误判、返回键误退出等稳定性问题",
+    "含 2.0.6 全部改进"
   ],
   "files": {
     "gitee": {
-      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-windows-x64-setup.exe",
-      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-android-arm64.apk"
+      "windows": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.1.0/ChronoSync-2.1.0-windows-x64-setup.exe",
+      "android": "https://gitee.com/harry09217891/ChronoSync/releases/download/v2.1.0/ChronoSync-2.1.0-android-arm64.apk"
     },
     "github": {
-      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-windows-x64-setup.exe",
-      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.0.6/ChronoSync-2.0.6-android-arm64.apk"
+      "windows": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.1.0/ChronoSync-2.1.0-windows-x64-setup.exe",
+      "android": "https://github.com/OH-YES0910/ChronoSync/releases/download/v2.1.0/ChronoSync-2.1.0-android-arm64.apk"
     }
   }
 }

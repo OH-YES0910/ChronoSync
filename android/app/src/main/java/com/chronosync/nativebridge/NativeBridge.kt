@@ -501,7 +501,10 @@ class NativeBridge(private val context: Context) {
     fun deleteStorage(path: String): String {
         return try {
             val f = File(path)
-            if (!knownStorageDirs().any { f.absolutePath.startsWith(it.absolutePath) }) {
+            // canonical 路径 + 分隔符边界，避免前缀相同的兄弟目录（如 uploads_backup）被误判为合法
+            val canonical = f.canonicalFile.path
+            if (!knownStorageDirs().any { canonical == it.canonicalFile.path ||
+                    canonical.startsWith(it.canonicalFile.path + File.separator) }) {
                 return "!路径不在缓存目录内，已拒绝删除"
             }
             if (!f.exists()) return "false"
@@ -532,14 +535,17 @@ class NativeBridge(private val context: Context) {
 
     private fun historyRoot(): File = File(context.filesDir, "history").apply { mkdirs() }
 
+    /** 净化历史记录 id：只允许字母数字/下划线/连字符，防目录穿越 */
+    private fun safeHistoryId(id: String): String? {
+        val safe = id.map { c -> if (c.isLetterOrDigit() || c == '_' || c == '-') c else '_' }.joinToString("")
+        return safe.ifEmpty { null }
+    }
+
     /** 保存一条历史记录；成功返回空串，失败返回 "!" + 错误 */
     @JavascriptInterface
     fun saveHistory(id: String, metaJson: String, srcPathsJson: String): String {
         return try {
-            val safeId = id.map { c ->
-                if (c.isLetterOrDigit() || c == '_' || c == '-') c else '_'
-            }.joinToString("")
-            if (safeId.isEmpty()) return "!无效的记录 id"
+            val safeId = safeHistoryId(id) ?: return "!无效的记录 id"
             val dir = File(historyRoot(), safeId).apply { mkdirs() }
             val arr = org.json.JSONArray(srcPathsJson)
             for (i in 0 until arr.length()) {
@@ -591,7 +597,8 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun loadHistory(id: String): String {
         return try {
-            val dir = File(historyRoot(), id)
+            val safeId = safeHistoryId(id) ?: return "!无效的记录 id"
+            val dir = File(historyRoot(), safeId)
             val meta = File(dir, "meta.json")
             if (!meta.exists()) return "!记录不存在"
             val v = JSONObject(meta.readText(Charsets.UTF_8))
@@ -613,7 +620,8 @@ class NativeBridge(private val context: Context) {
     @JavascriptInterface
     fun deleteHistory(id: String): String {
         return try {
-            val dir = File(historyRoot(), id)
+            val safeId = safeHistoryId(id) ?: return "!无效的记录 id"
+            val dir = File(historyRoot(), safeId)
             if (!dir.exists()) return "false"
             dir.deleteRecursively().toString()
         } catch (e: Exception) {

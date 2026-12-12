@@ -13,6 +13,8 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.ValueCallback
 import androidx.webkit.WebViewAssetLoader
+import java.io.File
+import java.io.FileInputStream
 
 /**
  * Phase 0：纯 WebView 壳。
@@ -41,10 +43,15 @@ class MainActivity : Activity() {
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
+        // 历史记录里的视频副本：/history/<记录id>/<文件>，需要 Range（视频 seek 必需）。
+        // WebViewAssetLoader.PathHandler 拿不到请求头，所以在 shouldInterceptRequest 里单独拦截。
+        val historyHandler = HistoryPathHandler(File(filesDir, "history"))
 
         webView = WebView(this)
-        // WebView 远程调试（chrome://inspect 或 adb forward CDP）
-        android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        // WebView 远程调试：仅可调试版本开启（chrome://inspect / adb forward CDP），
+        // 生产包关闭，避免拿到 USB 的人通过 devtools 调用全部 NativeBridge。
+        android.webkit.WebView.setWebContentsDebuggingEnabled(
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
         setContentView(webView)
 
         webView.settings.apply {
@@ -61,7 +68,14 @@ class MainActivity : Activity() {
             override fun shouldInterceptRequest(
                 view: WebView,
                 request: WebResourceRequest
-            ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+            ): WebResourceResponse? {
+                val url = request.url
+                val path = url.path
+                if (url.host == "appassets.androidplatform.net" && path != null && path.startsWith("/history/")) {
+                    return historyHandler.handle(path.substring("/history/".length))
+                }
+                return assetLoader.shouldInterceptRequest(url)
+            }
 
             override fun shouldOverrideUrlLoading(
                 view: WebView,
@@ -137,10 +151,14 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            finish()
+        if (!::webView.isInitialized) { finish(); return }
+        // 交给网页决定：工具页弹「确认返回」并存档，主页才真正退出。
+        // 网页钩子未就绪/异常时回退为直接退出，避免返回键失效。
+        webView.evaluateJavascript(
+            "(typeof window.csOnAndroidBack === 'function') ? window.csOnAndroidBack() : true"
+        ) { result ->
+            val shouldExit = result == null || result.equals("true", ignoreCase = true) || result == "1"
+            if (shouldExit) runOnUiThread { finish() }
         }
     }
 
@@ -165,4 +183,40 @@ class MainActivity : Activity() {
         }
         super.onDestroy()
     }
+}
+
+/**
+ * 历史记录视频的 PathHandler：/history/<记录id>/<文件名>
+ * 供前端 fetch 成 Blob 再转 objectURL 播放（安卓 WebView 对拦截流会二次应用 Range，
+ * 直接给 <video> 会解码失败；完整流 fetch 后走 blob 则 seek 正常）。
+ */
+private class HistoryPathHandler(private val root: File) {
+
+    fun handle(path: String): WebResourceResponse? {
+        return try {
+            val rootCanonical = root.canonicalFile
+            val file = File(rootCanonical, path).canonicalFile
+            // 防目录穿越：必须位于历史根目录内，且是普通文件
+            if (!file.path.startsWith(rootCanonical.path + File.separator) || !file.isFile) {
+                return error(404, "Not Found")
+            }
+            val mime = when (file.extension.lowercase()) {
+                "mp4", "m4v" -> "video/mp4"
+                "mov" -> "video/quicktime"
+                "webm" -> "video/webm"
+                "mkv" -> "video/x-matroska"
+                else -> "application/octet-stream"
+            }
+            WebResourceResponse(mime, null, 200, "OK", mapOf(
+                "Content-Length" to file.length().toString(),
+                "Cache-Control" to "no-store"
+            ), FileInputStream(file))
+        } catch (e: Exception) {
+            error(500, "Error")
+        }
+    }
+
+    private fun error(code: Int, reason: String): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", code, reason,
+            mapOf("Cache-Control" to "no-store"), "error".byteInputStream())
 }

@@ -17,13 +17,22 @@ const MIME = {
 };
 
 http.createServer((req, res) => {
-  // 去掉查询参数（?v=10 等缓存参数）
-  const urlPath = req.url.split('?')[0];
-  let filePath = path.join(DIR, urlPath === '/' ? 'index.html' : urlPath);
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405); res.end('Method Not Allowed'); return;
+  }
+  // 去掉查询参数（?v=10 等缓存参数），解码后限定只能访问站点目录内的文件
+  let rel;
+  try { rel = decodeURIComponent((req.url || '/').split('?')[0]); }
+  catch (_) { res.writeHead(400); res.end('Bad Request'); return; }
+  let filePath = path.resolve(DIR, '.' + (rel === '/' ? '/index.html' : rel));
+  // 防目录穿越：解析后的绝对路径必须仍在站点目录内
+  if (filePath !== DIR && !filePath.startsWith(DIR + path.sep)) {
+    res.writeHead(403); res.end('Forbidden'); return;
+  }
   const ext = path.extname(filePath);
 
   const headers = {
-    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Type': (MIME[ext] || 'application/octet-stream') + (ext === '.html' ? '; charset=utf-8' : ''),
   };
 
   fs.readFile(filePath, (err, data) => {

@@ -686,7 +686,17 @@
       }
     });
 
-    // 主循环
+    // 主循环（整体包 try/finally：任何异常/取消都要释放编码器、解码器与已解码帧，
+    // 否则失败重试会持续泄漏原生位图内存，安卓端多次失败后可能 OOM）
+    let cleanupDone = false;
+    const cleanup = () => {
+      if (cleanupDone) return;
+      cleanupDone = true;
+      try { encoder.close(); } catch (_) {}
+      for (const d of decoders) { try { d && d.close(); } catch (_) {} }
+      for (const list of decFrames) for (const fr of list) { try { fr.close(); } catch (_) {} }
+    };
+    try {
     for (let f = 0; f < totalFrames; f++) {
       if (shouldCancel()) { try { encoder.close(); } catch (_) {} throw new Error('EXPORT_CANCELLED'); }
       if (encError) throw encError;
@@ -729,15 +739,16 @@
     }
 
     await encoder.flush();
-    encoder.close();
-    for (const d of decoders) { try { d && d.close(); } catch (_) {} }
-    for (const list of decFrames) for (const f of list) { try { f.close(); } catch (_) {} }
 
     onProgress('mux', 1, null);
     // 必须用编码器自己的 avcC（其 SPS 尺寸=编码尺寸），源视频的 SPS 尺寸不同会导致解码错乱
     if (!encDescription) throw new Error('编码器未产出描述信息');
     const blob = muxer.finish(encDescription);
+    cleanup();
     return blob;
+    } finally {
+      cleanup();
+    }
   }
 
   // ---------- 对外 ----------

@@ -84,6 +84,11 @@
   display: none !important;
 }
 
+/* hidden 属性与 .hidden 类等价（storagePanel 等用 hidden 属性控制） */
+[hidden] {
+  display: none !important;
+}
+
 /* 步骤头部操作按钮容器：靠右，间距均匀 */
 .step-header-actions {
   margin-left: auto;
@@ -621,6 +626,35 @@ body {
 
 .region-box.active {
   display: block;
+}
+
+/* 同帧对比：计时器 / 速度 两类区域框 */
+.region-box-speed {
+  border-color: #4a9eff;
+  background: rgba(74, 158, 255, 0.18);
+}
+.region-type-btns {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.625rem;
+}
+.region-type-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.32rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+.region-type-btn .icon { width: 1em; height: 1em; }
+.region-type-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
 }
 
 .region-controls {
@@ -1468,6 +1502,11 @@ button.btn-auto-detect {
   font-size: 1rem;
   margin-bottom: 0.5rem;
   line-height: 1.6;
+  /* 历史记录详情等多行文本保留换行 */
+  white-space: pre-line;
+  max-height: 46vh;
+  overflow-y: auto;
+  word-break: break-word;
 }
 
 /* 历史记录详情等多行文本 */
@@ -1999,7 +2038,7 @@ button.btn-auto-detect {
   max-height: 80vh;
   display: flex;
   flex-direction: column;
-  z-index: 99950;
+  z-index: 900;
   background: linear-gradient(180deg, rgba(15,20,30,0.97), rgba(8,12,20,0.97));
   border: 1px solid rgba(0,240,255,0.25);
   border-radius: 10px;

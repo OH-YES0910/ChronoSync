@@ -31,6 +31,11 @@ const VIDEO_LOAD_TIMEOUT_MS = 30000;
 // 图表绘制 / SVG 导出 / 片段对比面板多处共用，避免各自硬编码导致风格漂移。
 const SS_SERIES_COLORS = ['#818cf8', '#34d399', '#c084fc', '#fbbf24'];
 
+// OCR 纠错测试面板：本地存储键与测试视频上限（面板默认不在 DOM，启用时需这些常量）
+const SS_OCR_TEST_KEY = 'csOcrTestHistory';
+const SS_OCR_TEST_ENGINE_KEY = 'csOcrTestEngine';
+const SS_OCR_TEST_MAX_VIDEOS = 4;
+
 // 导出成片「平均亮度」告警阈值（0~255）：低于此值视为画面异常偏暗（多半是硬解出了黑帧）
 const EXPORT_LUMA_WARN_THRESHOLD = 16;
 
@@ -156,26 +161,43 @@ async function csHistorySaveSpeedscope() {
     const vids = ssState.videos || [];
     const data = ssState.speedData || {};
     if (!vids.length || !Object.keys(data).length) return;
-    // 同一批视频 + 同样点数视为同一次结果，避免重复存档
+    const srcPaths0 = vids.map(v => v.nativePath || '');
+    if (!srcPaths0.some(p => p)) return; // 没有落盘视频，跳过
+    // 同一批视频 + 同样点数 + 同样的时间范围视为同一次结果，避免重复存档。
+    // 签名纳入 keys、segmentRange、scanResults 摘要：仅调滑块/重新扫描点数恰好相同也要更新存档。
+    const range = ssState.segmentRange || {};
+    // 用视频 name 与顺序生成签名（不依赖会话 id），保证历史恢复后签名仍一致
     const sig = vids.map(v => v.name).join('|') + '#' +
-      Object.keys(data).map(k => (data[k] || []).length).join(',');
+      vids.map(v => (data[v.id] || []).length).join(',') +
+      '#' + range.start + '-' + range.end +
+      '#' + vids.map(v => {
+        const r = (ssState.scanResults || {})[v.id];
+        return r ? (r.startTime + '~' + r.endTime) : '-';
+      }).join(',');
     if (sig === _csHistorySig) return;
+    // 先占位再 await，避免「识别完成存档」与「退出存档」并发写出两条重复记录
+    _csHistorySig = sig;
     const now = new Date();
     const pad = n => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
     const id = 'h_' + Date.now();
     const videos = vids.map((v, i) => {
-      const rawExt = String(v.name || '').split('.').pop() || 'mp4';
-      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt.toLowerCase() : 'mp4';
+      // 扩展名必须与原生复制端（NativeBridge.saveHistory / save_history）一致：
+      // 那边用源文件真实扩展名（保留大小写），这里不能 toLowerCase，否则安卓 Linux
+      // 大小写敏感时 load_history 拼出的路径找不到文件。
+      const nativeFile = String(v.nativePath || '');
+      const srcName = nativeFile.split(/[\\/]/).pop() || String(v.name || '');
+      const rawExt = srcName.includes('.') ? srcName.split('.').pop() : '';
+      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt : 'mp4';
       return {
+        id: v.id,                       // 会话内 id：恢复时用于把 regions/speedData 映射回视频
         name: v.name,
         file: 'v' + i + '.' + ext,
         duration: Number(v.duration) || 0,
         points: (data[v.id] || []).length
       };
     });
-    const srcPaths = vids.map(v => v.nativePath || '');
-    if (!srcPaths.some(p => p)) return; // 没有落盘视频，跳过
+    const srcPaths = srcPaths0;
     const meta = {
       id,
       name: stamp + ' 片段对比 · ' + vids.map(v => v.name).join(' + '),
@@ -190,10 +212,11 @@ async function csHistorySaveSpeedscope() {
       scanResults: ssState.scanResults
     };
     await csHistoryWrite(id, meta, srcPaths);
-    _csHistorySig = sig;
     console.log('[history] 已保存记录', id);
     renderStoragePanel();
   } catch (e) {
+    // 写入失败：仅当签名仍是我们占位的值时才回滚，避免干扰并发的另一次存档
+    if (_csHistorySig === sig) _csHistorySig = '';
     console.warn('[history] 保存失败:', e && e.message || e);
   }
 }
@@ -206,19 +229,30 @@ async function csHistorySaveChronosync() {
     const vids = state.videos || [];
     if (!vids.length) return;
     const frames = state.frames || {};
+    const speedData = state.speedData || {};
+    // 签名纳入 frames 与 speedData 的点数、keys 和单位：重新生成曲线/切换单位也能触发更新。
+    // 签名用视频 name 作键（稳定，不随会话 id 变化），避免历史恢复后签名不匹配而重复存档
     const sig = 'cs|' + vids.map(v => v.name).join('|') + '#' +
-      Object.keys(frames).map(k => (frames[k] || []).length).join(',');
+      vids.map(v => (frames[v.id] || []).length).join(',') +
+      '#' + vids.map(v => (speedData[v.id] || []).length).join(',') +
+      '#' + (state.speedUnit || 'kmh');
     if (sig === _csHistoryCsSig) return;
     const srcPaths = vids.map(v => v.nativePath || '');
     if (!srcPaths.some(p => p)) return;
+    // 先占位再 await，避免并发重复存档
+    _csHistoryCsSig = sig;
     const now = new Date();
     const pad = n => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
     const id = 'h_' + Date.now();
     const videos = vids.map((v, i) => {
-      const rawExt = String(v.name || '').split('.').pop() || 'mp4';
-      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt.toLowerCase() : 'mp4';
+      // 扩展名与原生复制端一致（保留源文件大小写），安卓大小写敏感时路径才能对上
+      const nativeFile = String(v.nativePath || '');
+      const srcName = nativeFile.split(/[\\/]/).pop() || String(v.name || '');
+      const rawExt = srcName.includes('.') ? srcName.split('.').pop() : '';
+      const ext = /^[a-z0-9]{2,5}$/i.test(rawExt) ? rawExt : 'mp4';
       return {
+        id: v.id,                       // 会话内 id：恢复时用于把 regions/frames/offsets 映射回视频
         name: v.name,
         file: 'v' + i + '.' + ext,
         duration: Number(v.duration) || 0,
@@ -232,15 +266,18 @@ async function csHistorySaveChronosync() {
       createdAt: Date.now(),
       videos,
       regions: state.regions,
+      speedRegions: state.speedRegions,
       frames,
       offsets: state.offsets,
-      bestOffset: state.bestOffset
+      bestOffset: state.bestOffset,
+      speedData,
+      speedUnit: state.speedUnit
     };
     await csHistoryWrite(id, meta, srcPaths);
-    _csHistoryCsSig = sig;
     console.log('[history] 已保存同帧记录', id);
     renderStoragePanel();
   } catch (e) {
+    if (_csHistoryCsSig === sig) _csHistoryCsSig = '';
     console.warn('[history] 同帧保存失败:', e && e.message || e);
   }
 }
@@ -276,7 +313,7 @@ function csScheduleHistoryFallback() {
 
 const CS_HISTORY_MODULE_LABEL = { speedscope: '片段对比', chronosync: '同帧对比' };
 
-/** 渲染历史记录面板（主页下方；点击查看详情，长按/右键删除） */
+/** 渲染历史记录面板（主页下方；点击打开/查看详情，长按/右键删除） */
 async function renderStoragePanel() {
   const row = document.getElementById('storagePanel');
   const body = document.getElementById('storageBody');
@@ -298,7 +335,7 @@ async function renderStoragePanel() {
   summary.innerHTML = items.length === 0
     ? `${icon('check')} 暂无历史记录（完成一次识别后自动保存）`
     : `共 <strong>${items.length}</strong> 条记录 · 占用 <strong>${csFmtSize(total)}</strong>` +
-      `<br><small class="storage-hint">点击查看详情 · 长按删除单条</small>`;
+      `<br><small class="storage-hint">点击打开 · 长按删除单条</small>`;
 
   body.innerHTML = items.length === 0 ? '' : items.map((it, i) => {
     const label = CS_HISTORY_MODULE_LABEL[it.module] || '记录';
@@ -314,7 +351,7 @@ async function renderStoragePanel() {
     </span>`;
   }).join('');
 
-  // 点击查看详情；长按（600ms）或右键删除；滚动（移动>10px）取消长按
+  // 点击打开（先看详情再确认）；长按（600ms）或右键删除；滚动（移动>10px）取消长按
   Array.from(body.querySelectorAll('.storage-item')).forEach(el => {
     const idx = Number(el.dataset.idx);
     const it = items[idx];
@@ -387,24 +424,260 @@ async function csHistoryShowEntry(id) {
         }
       }
     }
-    // 同帧对比记录：显示逐帧读取数量与对齐偏移
+    // 同帧对比记录：显示逐帧读取数量与各视频对齐偏移
     const frames = meta.frames || {};
     const frameIds = Object.keys(frames);
     if (frameIds.length) {
       const totalFrames = frameIds.reduce((s, k) => s + (frames[k] || []).length, 0);
       lines.push('');
       lines.push(`识别结果：${frameIds.length} 个视频 · 共 ${totalFrames} 帧读数`);
-      if (typeof meta.bestOffset === 'number' && meta.bestOffset) {
-        lines.push(`对齐偏移：${meta.bestOffset.toFixed(3)}s`);
-      }
+      const offs = meta.offsets || {};
+      const oldIds = csHistoryOldIds(meta);
+      const parts = vids.map((mv, i) => {
+        const o = offs[oldIds[i]];
+        return (typeof o === 'number' && Math.abs(o) > 0.0005)
+          ? `${mv.name.replace(/\.[^.]+$/, '')}: ${o > 0 ? '+' : ''}${o.toFixed(3)}s`
+          : null;
+      }).filter(Boolean);
+      if (parts.length) lines.push(`对齐偏移：${parts.join('，')}`);
     }
     if (meta.segmentRange) {
       lines.push('');
       lines.push(`路程范围：${meta.segmentRange.start}% ~ ${meta.segmentRange.end}%`);
     }
-    showAlert('历史记录详情', lines.join('\n'), 'check');
+    lines.push('');
+    lines.push('可点「打开」直接从应用内副本恢复，原视频删除也不影响。');
+    const ok = await showConfirm('历史记录详情', lines.join('\n'), {
+      confirmLabel: '打开',
+      cancelLabel: '关闭'
+    });
+    if (ok) await csHistoryOpen(id);
   } catch (e) {
     showAlert('读取失败', String(e.message || e), 'x-circle');
+  }
+}
+
+// ===== 从历史记录打开：恢复视频副本 + 识别数据 =====
+// 历史任务目录里的视频副本播放方式：
+// · 桌面 Tauri：asset 协议（convertFileSrc，原生支持 Range，可直接给 <video>）
+// · 安卓 WebView：/history/ 由 MainActivity 拦截，但 WebView 对拦截流会强制按 Range
+//   再切一次（直接给 <video> 会解码失败 code=4），因此先 fetch 成完整 Blob 再转 objectURL。
+//   实测 15MB 视频 fetch≈170ms、seek 精确，代价可接受。
+function csHistoryVideoUrl(absPath) {
+  if (!absPath) return null;
+  if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.convertFileSrc === 'function') {
+    try { return window.__TAURI__.core.convertFileSrc(String(absPath)); } catch (_) { return null; }
+  }
+  const p = String(absPath).replace(/\\/g, '/');
+  const idx = p.indexOf('/history/');
+  if (idx >= 0) return 'https://appassets.androidplatform.net' + p.slice(idx);
+  return null;
+}
+
+/** 安卓端把历史视频的拦截 URL 转成 Blob objectURL（避免 WebView 对拦截流二次 Range 切片） */
+async function csHistoryBlobUrl(url) {
+  if (!url || !/appassets\.androidplatform\.net\/history\//.test(url)) return url;
+  const resp = await fetch(url);   // 不带 Range：拿完整文件
+  if (!resp.ok) throw new Error('读取历史视频失败（HTTP ' + resp.status + '）');
+  // 大视频整文件读进内存有 OOM 风险，超过 500MB 明确拒绝（正常跑图单条远小于此）
+  const len = Number(resp.headers.get('Content-Length') || 0);
+  if (len > 500 * 1024 * 1024) throw new Error('历史视频过大（>' + Math.round(len / 1048576) + 'MB），无法载入，请用原视频重新分析');
+  return URL.createObjectURL(await resp.blob());
+}
+
+/**
+ * 构造「旧 id → 新 id」映射。
+ * 新记录 videos 带 id，直接一对一；旧记录没有 id，则用某个数据字段的 keys 按顺序兜底。
+ * 注意：这里返回的映射仅用于「key 恰好等于某个视频旧 id」的情况；
+ * 字段自身 key 顺序与 videos 不一致时，csHistoryRemap 会再按字段自己的 keys 顺序兜底。
+ */
+function csHistoryOldIds(meta) {
+  const list = meta.videos || [];
+  const keyed = ['speedData', 'frames', 'regions', 'speedRegions', 'offsets']
+    .map(k => Object.keys(meta[k] || {}))
+    .find(ids => ids.length >= list.length) ||
+    ['speedData', 'frames', 'regions', 'speedRegions', 'offsets']
+      .map(k => Object.keys(meta[k] || {}))
+      .find(ids => ids.length > 0) || [];
+  return list.map((mv, i) => mv.id || keyed[i] || null);
+}
+
+async function csHistoryBuildVideos(meta) {
+  const list = meta.videos || [];
+  const createdBlobs = [];   // 记录本次创建的 blob URL，中途失败时统一回收
+  try {
+    const newIds = list.map(() => generateId());
+    const oldIds = csHistoryOldIds(meta);
+    const videos = [];
+    for (let i = 0; i < list.length; i++) {
+      const mv = list[i];
+      const abs = mv.absPath || '';
+      let url = csHistoryVideoUrl(abs);
+      if (!url) throw new Error('当前环境无法读取历史视频文件（缺少原生文件访问）');
+      url = await csHistoryBlobUrl(url);
+      if (/^blob:/.test(url)) createdBlobs.push(url);
+      videos.push({
+        id: newIds[i],
+        name: mv.name || `视频${i + 1}`,
+        url,
+        duration: Number(mv.duration) || 0,
+        nativePath: abs || undefined
+      });
+    }
+    return { videos, oldIds, newIds };
+  } catch (e) {
+    // 部分失败：回收已创建的 blob，避免几十 MB 内存泄漏
+    createdBlobs.forEach(u => { try { URL.revokeObjectURL(u); } catch (_) {} });
+    throw e;
+  }
+}
+
+/**
+ * 把以「旧视频 id」为键的数据映射到新视频 id。
+ * - 新记录：key 命中 oldIds，按 id 精确映射（最稳）。
+ * - 旧记录：key 未命中（oldIds 全 null），按该字段 key 的排列顺序对应 videos 顺序；
+ *   这样即使 speedData/frames/regions 的键集合不同，也不会互相干扰丢数据。
+ */
+function csHistoryRemap(src, oldIds, newIds) {
+  const out = {};
+  if (!src) return out;
+  const keys = Object.keys(src);
+  const hasRealIds = oldIds.some(id => id != null);
+  keys.forEach((k, keyIdx) => {
+    let i = oldIds.indexOf(k);
+    if (i < 0 && !hasRealIds) {
+      // 旧记录没有 id：按字段自身的 key 顺序对应视频顺序
+      i = keyIdx < newIds.length ? keyIdx : -1;
+    }
+    if (i >= 0 && newIds[i] != null) out[newIds[i]] = src[k];
+  });
+  return out;
+}
+
+async function csHistoryOpen(id) {
+  let meta;
+  try {
+    meta = await csHistoryLoad(id);
+  } catch (e) {
+    showAlert('打开失败', String(e.message || e), 'x-circle');
+    return;
+  }
+  let built;
+  try {
+    built = await csHistoryBuildVideos(meta);
+  } catch (e) {
+    showAlert('打开失败', String(e.message || e), 'x-circle');
+    return;
+  }
+  if (meta.module === 'speedscope') {
+    csHistoryOpenSpeedscope(meta, built);
+  } else {
+    csHistoryOpenChronosync(meta, built);
+  }
+}
+
+function csHistoryOpenChronosync(meta, built) {
+  const { videos, oldIds, newIds } = built;
+  clearChronoSyncData();
+  state.videos = videos;
+  state.regions = csHistoryRemap(meta.regions, oldIds, newIds);
+  state.speedRegions = csHistoryRemap(meta.speedRegions, oldIds, newIds);
+  state.frames = csHistoryRemap(meta.frames, oldIds, newIds);
+  state.offsets = csHistoryRemap(meta.offsets, oldIds, newIds);
+  state.speedData = csHistoryRemap(meta.speedData, oldIds, newIds);
+  state.speedUnit = meta.speedUnit === 'mph' ? 'mph' : 'kmh';
+  state.bestOffset = Number(meta.bestOffset) || 0;
+  // 与存档签名公式严格一致：离开时若没有重新分析/生成曲线，不再复制一份历史
+  const rFrames = state.frames, rSpeed = state.speedData;
+  _csHistoryCsSig = 'cs|' + state.videos.map(v => v.name).join('|') + '#' +
+    state.videos.map(v => (rFrames[v.id] || []).length).join(',') +
+    '#' + state.videos.map(v => (rSpeed[v.id] || []).length).join(',') +
+    '#' + state.speedUnit;
+  // 恢复后同步单位按钮高亮
+  try { csSetSpeedUnit(state.speedUnit); } catch (_) {}
+
+  enterModule('chronosync');
+  renderVideoList();
+  updateButtons();
+
+  // 直接进入步骤3：已有识别结果，不再重新 OCR
+  document.querySelectorAll('.step').forEach(s => s.classList.add('hidden'));
+  document.getElementById('step3').classList.remove('hidden');
+  state.currentStep = 3;
+  updateStepper('cs', 3);
+  window.scrollTo(0, 0);
+  const resultEl = document.getElementById('analysisResult');
+  if (resultEl) resultEl.innerHTML = '<div class="done">已从历史记录恢复（使用应用内视频副本，无需原文件）</div>';
+  initSync();
+}
+
+function csHistoryOpenSpeedscope(meta, built) {
+  const { videos, oldIds, newIds } = built;
+  clearSpeedScopeData();
+  ssState.videos = videos;
+  ssState.regions = csHistoryRemap(meta.regions, oldIds, newIds);
+  ssState.speedData = csHistoryRemap(meta.speedData, oldIds, newIds);
+  ssState.scanResults = csHistoryRemap(meta.scanResults, oldIds, newIds);
+  ssState.segmentRange = meta.segmentRange || { start: 0, end: 100 };
+  ssState.speedUnit = meta.speedUnit === 'mph' ? 'mph' : 'kmh';
+  ssState.speedMode = meta.speedMode === 'real' ? 'real' : 'display';
+  const rData = ssState.speedData, rRange = ssState.segmentRange || {};
+  _csHistorySig = ssState.videos.map(v => v.name).join('|') + '#' +
+    ssState.videos.map(v => (rData[v.id] || []).length).join(',') +
+    '#' + rRange.start + '-' + rRange.end +
+    '#' + ssState.videos.map(v => {
+      const r = (ssState.scanResults || {})[v.id];
+      return r ? (r.startTime + '~' + r.endTime) : '-';
+    }).join(',');
+
+  enterModule('speedscope');
+  ssRenderVideoList();
+  try { ssSetSpeedUnit(ssState.speedUnit); } catch (_) {}
+  // 速度模式按钮高亮与恢复的数据模式保持一致（ssSetSpeedMode 的 === 早退无法直接复用）
+  try { ssSyncSpeedModeUI(ssState.speedMode); } catch (_) {}
+  const rs = document.getElementById('ss-rangeStart');
+  const re = document.getElementById('ss-rangeEnd');
+  if (rs) rs.value = ssState.segmentRange.start;
+  if (re) re.value = ssState.segmentRange.end;
+
+  // 直接进入步骤3：已有扫描结果，不再重新识别
+  document.querySelectorAll('#page-speedscope .step').forEach(s => s.classList.add('hidden'));
+  document.getElementById('ss-step3').classList.remove('hidden');
+  ssState.currentStep = 3;
+  updateStepper('ss', 3);
+  window.scrollTo(0, 0);
+  const resultEl = document.getElementById('ss-analysisResult');
+  if (resultEl) resultEl.innerHTML = '<div class="done">已从历史记录恢复（使用应用内视频副本，无需原文件）</div>';
+
+  // 兼容早期记录：scanResults 缺失时用速度数据补出片段区间
+  for (const v of ssState.videos) {
+    const cur = ssState.scanResults[v.id];
+    if (cur && cur.frames && cur.startTime !== undefined) continue;
+    const pts = (ssState.speedData && ssState.speedData[v.id]) || [];
+    if (pts.length) {
+      const times = pts.map(pp => pp && pp.time).filter(t => typeof t === 'number' && isFinite(t));
+      ssState.scanResults[v.id] = {
+        frames: pts,
+        startTime: times.length ? Math.min(...times) : 0,
+        endTime: times.length ? Math.max(...times) : (v.duration || 0)
+      };
+    }
+  }
+
+  ssDisplaySegmentComparison();
+
+  // 导出视频区不依赖速度曲线（片段裁剪本身就能导出），恢复后始终显示
+  const exportSection = document.getElementById('ssExportVideoSection');
+  if (exportSection) { exportSection.classList.remove('hidden'); exportSection.style.display = ''; }
+  try { ssRefreshExportUI(); } catch (_) {}
+
+  // 记录里带速度曲线数据时，一并恢复图表与曲线导出按钮
+  const hasCurve = Object.keys(ssState.speedData || {}).some(k => (ssState.speedData[k] || []).length);
+  if (hasCurve) {
+    const chartContainer = document.getElementById('ss-segmentChartContainer');
+    if (chartContainer) { chartContainer.classList.remove('hidden'); chartContainer.style.display = ''; }
+    try { ssDrawChart(); } catch (e) { console.warn('[history] 图表恢复失败:', e); }
+    try { ssSetExportButtonsEnabled(true); } catch (_) {}
   }
 }
 
@@ -442,8 +715,9 @@ function csFormatEstimate(durationSec, bitrateBps) {
   const bytes = (bitrateBps * Math.max(0, durationSec)) / 8;
   const mb = bytes / 1048576;
   const size = mb >= 10 ? mb.toFixed(0) : mb.toFixed(1);
-  const mm = Math.floor(durationSec / 60);
-  const ss = Math.round(durationSec % 60);
+  const total = Math.round(Math.max(0, durationSec));
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
   return `${icon('clock')}<span>预计约 <strong>${size} MB</strong> · 时长 ${mm}:${String(ss).padStart(2, '0')}</span>`;
 }
 
@@ -555,7 +829,10 @@ function escapeHTML(s) {
 const state = {
   videos: [],              // [{id, file, url, name, duration}]
   currentStep: 1,          // 当前向导步骤（顶部步骤条用）
-  regions: {},             // {videoId: {x, y, w, h}} 百分比
+  regions: {},             // {videoId: {x, y, w, h}} 计时器区域百分比
+  speedRegions: {},        // {videoId: {x, y, w, h}} 速度区域百分比（速度曲线用）
+  speedData: {},           // {videoId: [{time, speed}]} 速度曲线数据
+  speedUnit: 'kmh',        // 'kmh' | 'mph'
   frames: {},              // {videoId: [{videoTime, timerValue}]}
   offsets: {},             // {videoId: offsetSeconds}
   bestOffset: 0,           // 最佳偏移量
@@ -593,6 +870,7 @@ function createSyncEngine(cfg) {
   let playing = false;
   let rafId = null;       // rAF 回调 id
   let rvfcId = null;      // requestVideoFrameCallback id
+  let masterPausedTicks = 0;  // master 连续 paused 的帧数（play 启动瞬间有宽限）
   let lastProgress = -1;
   let lastTick = 0;
   let seeking = false;    // seekTo 进行中标记，防止 onProgress 用旧值覆盖滑块
@@ -716,15 +994,25 @@ function createSyncEngine(cfg) {
   }
 
   // 核心同步步进：进度更新 + 终点检测 + slave 追赶
+  let lastSyncStep = 0;
   function syncStep() {
     if (!playing) return;
+    // 双驱动（rVFC + rAF）节流：40ms 内只执行一次
+    const nowMs = performance.now();
+    if (nowMs - lastSyncStep < 40) return;
+    lastSyncStep = nowMs;
     if (!master) return;
     if (master.paused) {
-      // master 意外暂停（用户点了视频、缓冲等）→ 暂停全部保持同步
+      // 宽限：play() 是异步的，刚启动的前几帧 paused 可能仍为 true。
+      // 连续约 0.5 秒都没播起来才判定为意外暂停（用户点了视频、缓冲失败等）。
+      masterPausedTicks++;
+      if (masterPausedTicks <= 15) return;
+      // master 意外暂停 → 暂停全部保持同步
       stopAll(false);
       if (onStateChange) onStateChange(false);
       return;
     }
+    masterPausedTicks = 0;
     // master 缓冲中（readyState < 2 = HAVE_CURRENT_DATA）：跳过本帧同步，避免等待期间积累漂移
     if (master.readyState < 2) return;
     let mt = master.currentTime;
@@ -784,8 +1072,14 @@ function createSyncEngine(cfg) {
         return;
       }
 
-      // 用户暂停的 slave 不干预（非引擎暂停）
-      if (v.paused) return;
+      // slave 暂停中：如果是浏览器拒绝/中断了 play()（自动播放策略、解码器繁忙等），
+      // 只要它仍在自己的区间内，就主动恢复，否则会出现「主视频在播、某个片段一直不动」。
+      if (v.paused) {
+        if (playing && target >= (s.start != null ? s.start : 0) && (s.end == null || target < s.end)) {
+          v.play().catch(() => {});
+        }
+        return;
+      }
 
       const drift = v.currentTime - target;
       const abs = Math.abs(drift);
@@ -891,19 +1185,29 @@ function createSyncEngine(cfg) {
 
         Promise.all(bufferPromises).then(() => {
           if (!playing) return;
-          // 全部同时 play
-          allVideos().forEach(v => {
+          // 全部同时 play；等 play Promise 完成再启动同步循环。
+          // 否则首个帧回调到来时 master.paused 可能还是 true（play 异步未完成），
+          // syncStep 会误判成「意外暂停」并 stopAll，表现为点了播放却立刻停住。
+          const playPromises = allVideos().map(v => {
             v.playbackRate = 1.0;
-            v.play().catch(() => {});
+            return v.play().catch((e) => {
+              console.warn('[SyncEngine] play 被拒绝:', v.id || v.currentSrc, e && e.name, e && e.message);
+            });
           });
-          lastProgress = -1;
-          // rVFC 优先，降级 rAF
-          if (master && 'requestVideoFrameCallback' in master) {
-            rvfcId = master.requestVideoFrameCallback(onMasterFrame);
-          } else {
+          Promise.all(playPromises).then(() => {
+            if (!playing) return;
+            lastProgress = -1;
+            masterPausedTicks = 0;
+            // rVFC 精确同步 + rAF 兜底：
+            // rVFC 只在视频真正出新帧时触发，视频暂停/标签页不可见时会停，
+            // 此时没人调用 syncStep，既检测不到边界也无法恢复播放（状态卡在 playing）。
+            // rAF 兜底保证 syncStep 持续运行（syncStep 内部有 40ms 节流，双驱动不会翻倍）。
+            if (master && 'requestVideoFrameCallback' in master) {
+              rvfcId = master.requestVideoFrameCallback(onMasterFrame);
+            }
             rafId = requestAnimationFrame(tick);
-          }
-          if (onStateChange) onStateChange(true);
+            if (onStateChange) onStateChange(true);
+          });
         });
       });
     },
@@ -950,6 +1254,17 @@ function init() {
   ssInit();
   setupBeforeUnload();
 }
+
+// 安卓硬件返回键：由 MainActivity.onBackPressed 调用。
+// 工具页走正常「确认返回主页」流程（会存档）；主页则返回 false 让原生退出。
+window.csOnAndroidBack = function () {
+  const page = state.currentPage;
+  if (page && page !== 'home') {
+    confirmExit(page);
+    return false;   // 已接管，不退出应用
+  }
+  return true;        // 主页：交回原生 finish()
+};
 
 // ===== 刷新/关闭提醒 =====
 function setupBeforeUnload() {
@@ -1039,25 +1354,30 @@ function closeAlert() {
   document.getElementById('alertModal').style.display = '';
 }
 
-function showConfirm(title, message) {
+function showConfirm(title, message, opts = {}) {
+  const confirmLabel = opts.confirmLabel || '确认';
+  const cancelLabel = opts.cancelLabel || '取消';
+  const iconName = opts.icon || (confirmLabel === '打开' ? 'folder-open' : 'alert');
   return new Promise(resolve => {
-    // Remove existing overlay if any
+    // 新弹窗打开时，先让旧弹窗的 Promise 以 false 结束（否则旧 await 永久悬空）
     const existing = document.querySelector('.confirm-overlay');
+    if (existing && typeof existing._resolveConfirm === 'function') existing._resolveConfirm(false);
     if (existing) existing.remove();
+
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay confirm-overlay';
     overlay.style.display = 'flex';
     overlay.style.zIndex = '1001';
     overlay.innerHTML = `
       <div class="modal-box">
-        <div class="modal-icon" aria-hidden="true">${icon('alert')}</div>
+        <div class="modal-icon" aria-hidden="true">${icon(iconName)}</div>
         <div class="modal-actions">
-          <button class="modal-btn modal-btn-cancel" data-action="cancel">取消</button>
-          <button class="modal-btn modal-btn-confirm" data-action="confirm">确认</button>
+          <button class="modal-btn modal-btn-cancel" data-action="cancel"></button>
+          <button class="modal-btn modal-btn-confirm" data-action="confirm"></button>
         </div>
       </div>
     `;
-    
+
     const titleEl = document.createElement('h3');
     titleEl.className = 'modal-title';
     titleEl.textContent = title;
@@ -1067,19 +1387,38 @@ function showConfirm(title, message) {
     const modalBox = overlay.querySelector('.modal-box');
     modalBox.insertBefore(msgEl, modalBox.querySelector('.modal-actions'));
     modalBox.insertBefore(titleEl, msgEl);
-    
+    // 文案用 textContent 写入，避免 innerHTML 拼接带来的注入风险
+    overlay.querySelector('[data-action="cancel"]').textContent = cancelLabel;
+    overlay.querySelector('[data-action="confirm"]').textContent = confirmLabel;
+
+    let settled = false;
     const cleanup = (result) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey);
       overlay.remove();
       resolve(result);
     };
-    
+    // 供后来者（新弹窗）让本 Promise 以 false 结束
+    overlay._resolveConfirm = cleanup;
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); cleanup(false); }
+      else if (e.key === 'Enter' && document.activeElement === overlay.querySelector('[data-action="confirm"]')) {
+        e.preventDefault(); cleanup(true);
+      }
+    };
+
     overlay.querySelector('[data-action="cancel"]').addEventListener('click', () => cleanup(false));
     overlay.querySelector('[data-action="confirm"]').addEventListener('click', () => cleanup(true));
     overlay.addEventListener('click', (e) => {
       if (e.target === overlay) cleanup(false);
     });
-    
+    document.addEventListener('keydown', onKey);
+
     document.body.appendChild(overlay);
+    const firstBtn = overlay.querySelector('[data-action="confirm"]');
+    if (firstBtn) firstBtn.focus();
   });
 }
 
@@ -1124,24 +1463,28 @@ function clearChronoSyncData() {
     stateSyncEngine = null;
   }
   
-  // 清理视频URL
-  state.videos.forEach(v => {
-    URL.revokeObjectURL(v.url);
-  });
-  
-  // 重置状态
-  state.videos = [];
-  state.regions = {};
-  state.frames = {};
-  state.offsets = {};
-  state.bestOffset = 0;
-  state.exportOrder = {};
-  
-  // 清空UI
+  // 先停掉正在播放/解码的 video 元素，再撤销 URL，避免 revoke 后触发解码错误
+  document.querySelectorAll('#comparisonArea video').forEach(v => { try { v.pause(); v.src = ''; v.load(); } catch (_) {} });
   document.getElementById('comparisonArea').innerHTML = '';
   document.getElementById('analysisResult').innerHTML = '';
   document.getElementById('videoList').innerHTML = '';
   document.getElementById('nextBtn1').disabled = true;
+
+  // 清理视频URL（含历史恢复的 Blob URL）
+  state.videos.forEach(v => {
+    URL.revokeObjectURL(v.url);
+  });
+
+  // 重置状态
+  state.videos = [];
+  state.regions = {};
+  state.speedRegions = {};
+  state.speedData = {};
+  state.frames = {};
+  state.offsets = {};
+  state.bestOffset = 0;
+  state.exportOrder = {};
+  state.csChartZoom = 1; state.csChartPanX = 0; state.csChartPanY = 0;
   
   // 重置步骤显示
   document.getElementById('step1').classList.remove('hidden');
@@ -1159,12 +1502,13 @@ function clearSpeedScopeData() {
     ssSyncEngine = null;
   }
 
-  // 清理视频URL
-  ssState.videos.forEach(v => {
-    URL.revokeObjectURL(v.url);
+  // 收集视频 URL，等video元素销毁后再 revoke（含历史恢复的 Blob URL）
+  const oldUrls = (ssState.videos || []).map(v => v.url).filter(Boolean);
+
+  // Clean up cached videos（先停掉解码，再 revoke）
+  document.querySelectorAll('#page-speedscope video').forEach(v => {
+    try { v.pause(); v.src = ''; v.load(); } catch (_) {}
   });
-  
-  // Clean up cached videos
   if (typeof ssVideoCache !== 'undefined') {
     Object.values(ssVideoCache).forEach(v => {
       if (v && v.src) { v.src = ''; v.load(); v.remove(); }
@@ -1172,6 +1516,7 @@ function clearSpeedScopeData() {
     if (ssVideoCache instanceof Map) ssVideoCache.clear();
     else { for (const k in ssVideoCache) delete ssVideoCache[k]; }
   }
+  oldUrls.forEach(u => URL.revokeObjectURL(u));
   
   // 重置状态
   ssState.videos = [];
@@ -1275,6 +1620,8 @@ function setupUpload() {
   
   input.addEventListener('change', e => {
     handleFiles(e.target.files);
+    // 清空 value，允许删除后再次选择同一个文件（否则 change 不触发）
+    e.target.value = '';
   });
 }
 
@@ -1420,23 +1767,27 @@ function updateButtons() {
 
 // ===== 步骤2: 区域选择 =====
 function initRegionSelection() {
-  // Don't reset if regions already set
-  if (ssState.regionStartMs != null && ssState.regionEndMs != null) return;
-
+  // 移除片段对比遗留的死字段检查（regionStartMs/EndMs 从未赋值，本函数永不生效）。
+  // 重建面板是幂等的；下方会把已保存的框位置回填，用户重进步骤2不会丢框。
   const container = document.getElementById('regionPanels');
   
   container.innerHTML = state.videos.map(v => `
     <div class="region-panel" id="panel-${v.id}">
       <h3>${escapeHTML(v.name)}</h3>
-      <div class="region-selector" id="selector-${v.id}">
+      <div class="region-type-btns">
+        <button type="button" class="region-type-btn active" data-type="timer" onclick="setRegionType('${v.id}','timer')">${icon('stopwatch')}<span>计时器</span></button>
+        <button type="button" class="region-type-btn" data-type="speed" onclick="setRegionType('${v.id}','speed')">${icon('chart')}<span>速度</span></button>
+      </div>
+      <div class="region-selector" id="selector-${v.id}" data-active-type="timer">
         <video id="video-${v.id}" muted></video>
-        <div class="region-box" id="box-${v.id}"></div>
+        <div class="region-box region-box-timer" data-type="timer" id="box-timer-${v.id}"></div>
+        <div class="region-box region-box-speed" data-type="speed" id="box-speed-${v.id}"></div>
       </div>
       <div class="region-controls">
         <input type="range" id="seek-${v.id}" min="0" max="100" value="10">
         <button onclick="randomSeek('${v.id}')">${icon('dice')}<span>随机</span></button>
       </div>
-      <div class="region-display" id="display-${v.id}">未选择区域</div>
+      <div class="region-display" id="display-${v.id}">计时器: 未选择 · 速度: 未选择</div>
     </div>
   `).join('');
   
@@ -1451,21 +1802,62 @@ function initRegionSelection() {
     slider.addEventListener('input', () => {
       video.currentTime = (slider.value / 100) * video.duration;
     });
-    
+
+    // 回填已保存的框位置（百分比 → 选择器像素），重进步骤2不丢框。
+    // 必须用像素：拖拽结束时按 box.style.left 的像素值换算回百分比。
+    // 延迟到下一帧，等 CSS 布局完成拿到真实 selector 尺寸。
+    requestAnimationFrame(() => {
+      const selEl = document.getElementById(`selector-${v.id}`);
+      const applyBox = (box, region) => {
+        if (!box || !region || !selEl) return;
+        const rect = selEl.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        box.style.left = ((region.x || 0) / 100 * rect.width) + 'px';
+        box.style.top = ((region.y || 0) / 100 * rect.height) + 'px';
+        box.style.width = ((region.w || 0) / 100 * rect.width) + 'px';
+        box.style.height = ((region.h || 0) / 100 * rect.height) + 'px';
+        box.classList.add('active');
+      };
+      applyBox(document.getElementById(`box-timer-${v.id}`), state.regions[v.id]);
+      applyBox(document.getElementById(`box-speed-${v.id}`), state.speedRegions[v.id]);
+    });
+
     setupRegionDrag(v.id);
   });
-  
+
   updateButtons();
+  // 同步显示文字与按钮高亮
+  state.videos.forEach(v => updateRegionDisplay(v.id));
 }
 
-// ===== 拖拽框选（支持鼠标+触屏）=====
+// ===== 区域类型切换（计时器 / 速度）=====
+function setRegionType(videoId, type) {
+  const selector = document.getElementById(`selector-${videoId}`);
+  if (!selector) return;
+  selector.dataset.activeType = type;
+  document.querySelectorAll(`#panel-${videoId} .region-type-btn`).forEach(b => {
+    b.classList.toggle('active', b.dataset.type === type);
+  });
+  // 当前类型的框高亮，另一类半透明，避免两个框重叠时看不清
+  const timerBox = document.getElementById(`box-timer-${videoId}`);
+  const speedBox = document.getElementById(`box-speed-${videoId}`);
+  if (timerBox) timerBox.style.opacity = type === 'timer' ? '1' : '0.35';
+  if (speedBox) speedBox.style.opacity = type === 'speed' ? '1' : '0.35';
+}
+
+// ===== 拖拽框选（支持鼠标+触屏，计时器/速度两类区域）=====
 function setupRegionDrag(videoId) {
   const selector = document.getElementById(`selector-${videoId}`);
-  const box = document.getElementById(`box-${videoId}`);
   const display = document.getElementById(`display-${videoId}`);
+  const boxTimer = document.getElementById(`box-timer-${videoId}`);
+  const boxSpeed = document.getElementById(`box-speed-${videoId}`);
   
   let isDragging = false;
   let startX, startY;
+  let activeBox = null;
+
+  function activeType() { return selector.dataset.activeType || 'timer'; }
+  function boxFor(type) { return type === 'speed' ? boxSpeed : boxTimer; }
   
   function getPos(e) {
     const rect = selector.getBoundingClientRect();
@@ -1482,28 +1874,32 @@ function setupRegionDrag(videoId) {
     startX = pos.x;
     startY = pos.y;
     isDragging = true;
+    activeBox = boxFor(activeType());
+    if (!activeBox) return;
     
-    box.style.left = startX + 'px';
-    box.style.top = startY + 'px';
-    box.style.width = '0px';
-    box.style.height = '0px';
-    box.classList.add('active');
+    activeBox.style.left = startX + 'px';
+    activeBox.style.top = startY + 'px';
+    activeBox.style.width = '0px';
+    activeBox.style.height = '0px';
+    activeBox.classList.add('active');
   }
   
   function onMove(e) {
-    if (!isDragging) return;
+    if (!isDragging || !activeBox) return;
     e.preventDefault();
     
     const pos = getPos(e);
-    box.style.left = Math.min(startX, pos.x) + 'px';
-    box.style.top = Math.min(startY, pos.y) + 'px';
-    box.style.width = Math.abs(pos.x - startX) + 'px';
-    box.style.height = Math.abs(pos.y - startY) + 'px';
+    activeBox.style.left = Math.min(startX, pos.x) + 'px';
+    activeBox.style.top = Math.min(startY, pos.y) + 'px';
+    activeBox.style.width = Math.abs(pos.x - startX) + 'px';
+    activeBox.style.height = Math.abs(pos.y - startY) + 'px';
   }
   
   function onEnd(e) {
-    if (!isDragging) return;
+    if (!isDragging || !activeBox) return;
     isDragging = false;
+    const box = activeBox;
+    activeBox = null;
     
     const rect = selector.getBoundingClientRect();
     const left = parseFloat(box.style.left);
@@ -1526,20 +1922,34 @@ function setupRegionDrag(videoId) {
       return;
     }
     
-    state.regions[videoId] = { x: +x, y: +y, w: +w, h: +h };
-    display.textContent = `x=${x}% y=${y}% w=${w}% h=${h}%`;
-    display.style.color = 'var(--success)';
+    const type = box.dataset.type || (box === boxSpeed ? 'speed' : 'timer');
+    if (type === 'speed') {
+      state.speedRegions[videoId] = { x: +x, y: +y, w: +w, h: +h };
+    } else {
+      state.regions[videoId] = { x: +x, y: +y, w: +w, h: +h };
+    }
+    updateRegionDisplay(videoId);
     updateButtons();
   }
   
   selector.addEventListener('mousedown', onStart);
   selector.addEventListener('mousemove', onMove);
   selector.addEventListener('mouseup', onEnd);
-  selector.addEventListener('mouseleave', () => { isDragging = false; });
+  // 拖拽中鼠标移出选择器：按最后位置结束并保存框（不要直接丢弃，避免用户白框一次）
+  selector.addEventListener('mouseleave', (e) => { if (isDragging) onEnd(e); });
   
   selector.addEventListener('touchstart', onStart, { passive: false });
   selector.addEventListener('touchmove', onMove, { passive: false });
   selector.addEventListener('touchend', onEnd);
+}
+
+// 刷新区域状态文字（计时器 + 速度）
+function updateRegionDisplay(videoId) {
+  const display = document.getElementById(`display-${videoId}`);
+  if (!display) return;
+  const fmt = (r) => r ? `x=${r.x}% y=${r.y}% w=${r.w}% h=${r.h}%` : '未选择';
+  display.textContent = `计时器: ${fmt(state.regions[videoId])} · 速度: ${fmt(state.speedRegions[videoId])}`;
+  display.style.color = (state.regions[videoId] || state.speedRegions[videoId]) ? 'var(--success)' : '';
 }
 
 // ===== 随机跳转 =====
@@ -1562,7 +1972,7 @@ function randomSeek(videoId) {
 async function autoDetectRegion(videoId) {
   const video = document.getElementById(`video-${videoId}`);
   const selector = document.getElementById(`selector-${videoId}`);
-  const box = document.getElementById(`box-${videoId}`);
+  const box = document.getElementById(`box-timer-${videoId}`);
   const display = document.getElementById(`display-${videoId}`);
   
   if (!video || !video.videoWidth) return;
@@ -1784,10 +2194,240 @@ async function autoDetectRegion(videoId) {
   box.style.height=(sr.height*hPct/100)+'px';
   box.classList.add('active');
   
-  display.textContent=`已识别: x=${xPct}% y=${yPct}% w=${wPct}% h=${hPct}% (${count}px @ t=${seekTime}s)`;
-  display.style.color='var(--success)';
+  updateRegionDisplay(videoId);
   updateButtons();
 }
+
+// ============================================================
+// ===== 同帧对比：速度曲线（与片段对比同款：单位/采样率/生成/导出）=====
+// ============================================================
+function csSetSpeedUnit(unit) {
+  state.speedUnit = unit === 'mph' ? 'mph' : 'kmh';
+  document.querySelectorAll('#page-chronosync .ss-unit-inline-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.unit === state.speedUnit);
+  });
+  // 复用片段对比的绘制入口，显式传入同帧对比的数据源与画布
+  if (Object.keys(state.speedData || {}).length) {
+    try { ssDrawChart({ ctx: csSpeedCtx(), canvasId: 'csSpeedChart', legendId: 'csChartLegend' }); } catch (_) {}
+  }
+}
+
+// 采样率标签联动
+(function csInitSampleRateLabel() {
+  const s = document.getElementById('csSampleRate');
+  const l = document.getElementById('csSampleRateVal');
+  if (!s || !l) return;
+  const upd = () => { l.textContent = '每' + s.value + '帧'; };
+  s.addEventListener('input', upd);
+  upd();
+})();
+
+/**
+ * 同帧对比：优先用原生 FFmpeg 批量抽帧（安卓/桌面，快），
+ * 返回按采样点下标加载帧图的函数；没有 nativePath 或非原生环境返回 null（调用方降级 seek）。
+ */
+async function csCreateFrameLoader(v, vi, timestamps) {
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const hasBridge = isAndroid && window.NativeBridge && typeof window.NativeBridge.extractSpeedFramesAsync === 'function';
+  const useTauri = !!(window.__TAURI__ && window.__TAURI__.core);
+  if (!v.nativePath || (!hasBridge && !useTauri)) return null;
+  const prefix = `v${vi}`;
+  if (hasBridge) {
+    await new Promise((resolve, reject) => {
+      const jobId = (Date.now() % 100000) + vi;
+      let done = false;
+      const finish = (fn, val) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        fn(val);
+      };
+      const timer = setTimeout(() => finish(reject, new Error('抽帧超时')), 120000);
+      window.__onNativeExtract = (p) => {
+        if (!p || p.jobId !== jobId) return;
+        if (p.stage === 'done') finish(resolve);
+        else if (p.stage === 'error') finish(reject, new Error(p.error || '抽帧失败'));
+      };
+      try {
+        const ok = window.NativeBridge.extractSpeedFramesAsync(jobId, v.nativePath, JSON.stringify(timestamps), prefix);
+        if (!ok) finish(reject, new Error('抽帧提交失败'));
+      } catch (e) { finish(reject, e); }
+    });
+    return (idx) => new Promise((resolve, reject) => {
+      const frameName = `${prefix}_${String(idx + 1).padStart(4, '0')}.jpg`;
+      const dataUrl = window.NativeBridge.readSpeedFrameBase64(frameName);
+      if (!dataUrl) { reject(new Error('帧读取失败: ' + frameName)); return; }
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error('帧加载失败: ' + frameName));
+      im.src = dataUrl;
+    });
+  }
+  // Tauri 桌面
+  await window.__TAURI__.core.invoke('extract_speed_frames_batch', {
+    videoPath: v.nativePath,
+    timestamps,
+    prefix,
+  });
+  const dir = await window.__TAURI__.core.invoke('get_speed_frames_dir');
+  return (idx) => new Promise((resolve, reject) => {
+    const frameName = `${prefix}_${String(idx + 1).padStart(4, '0')}.jpg`;
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('帧加载失败: ' + frameName));
+    // Tauri 前端在 http://tauri.localhost 源下，本机绝对路径必须经 asset 协议转换，
+    // 否则会被当成相对 URL 导致图片加载失败（桌面速度曲线全废）
+    const abs = `${dir}/${frameName}`;
+    try { im.src = window.__TAURI__.core.convertFileSrc(abs); }
+    catch (_) { im.src = abs; }
+  });
+}
+
+// ============================================================
+// ===== 同帧对比：速度曲线生成（复用片段对比的批量 OCR / 图表 / 导出）=====
+// ============================================================
+
+/** 构造同帧对比的数据源上下文（供 ssDrawChart / ssExport* 复用） */
+function csSpeedCtx() {
+  return {
+    videos: state.videos,
+    speedData: state.speedData,
+    speedMode: 'display',
+    speedUnit: state.speedUnit,
+    // zoom/pan 从 state 读写，保证重绘（csSpeedCtx 每次新建对象）后缩放状态不丢
+    get chartZoom() { return state.csChartZoom || 1; },
+    set chartZoom(v) { state.csChartZoom = v; },
+    get chartPanX() { return state.csChartPanX || 0; },
+    set chartPanX(v) { state.csChartPanX = v; },
+    get chartPanY() { return state.csChartPanY || 0; },
+    set chartPanY(v) { state.csChartPanY = v; },
+  };
+}
+
+async function csGenerateSpeedCurve() {
+  // 速度曲线只读取速度区域，不依赖计时器框（计时器框用于同帧对齐）
+  const missing = state.videos.filter(v => !state.speedRegions[v.id]);
+  if (missing.length) {
+    showAlert('缺少区域', `以下视频还没有框选速度区域：\n${missing.map(v => v.name).join('\n')}`);
+    return;
+  }
+  const btn = document.getElementById('csGenCurveBtn');
+  const chart = document.getElementById('csChartContainer');
+  const prog = document.getElementById('csSpeedCurveProgress');
+  const fill = document.getElementById('csSpeedCurveFill');
+  const label = document.getElementById('csSpeedCurveLabel');
+  if (btn) btn.disabled = true;
+  if (chart) chart.classList.remove('hidden');
+  if (prog) prog.classList.remove('hidden');
+  const setP = (pct, text) => {
+    if (fill) fill.style.width = pct + '%';
+    if (label && text) label.textContent = text;
+  };
+  try {
+    await ocrInitOrThrow();
+    const sampleRate = parseInt(document.getElementById('csSampleRate')?.value || '15', 10) || 15;
+    state.speedData = {};
+    const totalVideos = state.videos.length;
+    for (let vi = 0; vi < totalVideos; vi++) {
+      const v = state.videos[vi];
+      const speedReg = state.speedRegions[v.id];
+      const fps = (await detectFpsFromMetadata(v)) || 30;
+      // 离屏 video：取 duration + seek 降级抽帧
+      const video = document.createElement('video');
+      video.src = v.url;
+      video.muted = true;
+      video.preload = 'auto';
+      video.style.cssText = 'position:absolute;top:0;left:0;width:320px;height:180px;opacity:0;pointer-events:none;z-index:-1;';
+      document.body.appendChild(video);
+      await new Promise(res => {
+        video.addEventListener('loadedmetadata', res, { once: true });
+        setTimeout(res, 5000);
+        video.load();
+      });
+      const dur = video.duration || 0;
+      const stepSec = sampleRate / fps;
+      const timestamps = [];
+      for (let t = 0; t < dur; t += stepSec) timestamps.push(t);
+      if (!timestamps.length) timestamps.push(0);
+
+      // 抽帧：优先原生 FFmpeg（快），失败降级 seek
+      let loader = null;
+      try {
+        for (let w = 0; w < 16 && !v.nativePath; w++) {
+          setP(Math.round((vi / totalVideos) * 75), `准备视频 ${v.name}…`);
+          await new Promise(r => setTimeout(r, 500));
+        }
+        if (v.nativePath) {
+          setP(Math.round((vi / totalVideos) * 75), `抽帧 ${v.name}…`);
+          loader = await csCreateFrameLoader(v, vi, timestamps);
+        }
+      } catch (e) {
+        console.warn('[cs] FFmpeg 抽帧失败，降级 seek:', e && e.message || e);
+        loader = null;
+      }
+      const loadImage = loader || (async (idx) => {
+        const target = timestamps[idx];
+        video.currentTime = target;
+        // 超时与 seeked 必须区分：超时后当前画面不是目标帧，不能当作有效帧识别
+        const ok = await new Promise(res => {
+          let settled = false;
+          const h = () => { if (settled) return; settled = true; clearTimeout(to); video.removeEventListener('seeked', h); res(true); };
+          const to = setTimeout(() => { if (settled) return; settled = true; video.removeEventListener('seeked', h); res(false); }, 1500);
+          video.addEventListener('seeked', h);
+        });
+        if (!ok || Math.abs(video.currentTime - target) > 0.1) throw new Error('seek 超时或落点偏差过大');
+        const c = document.createElement('canvas');
+        c.width = video.videoWidth || 2;
+        c.height = video.videoHeight || 2;
+        if (video.videoWidth && video.videoHeight) c.getContext('2d').drawImage(video, 0, 0);
+        return c;
+      });
+
+      // 复用片段对比的批量拼接 OCR
+      const job = { vi, v, regions: { speed: speedReg }, timestamps };
+      const speeds = await ssBatchOcrSpeedFromImages(job, loadImage, (frac) => {
+        setP(Math.round(((vi + frac * 0.9) / totalVideos) * 75), `识别速度 ${v.name}…`);
+      });
+      state.speedData[v.id] = timestamps.map((t, i) => ({ time: t, speed: speeds[i] }));
+      video.src = '';
+      video.load();
+      video.remove();
+    }
+    setP(88, '正在绘制图表…');
+    // 复用片段对比的图表绘制（同一套样式/坐标轴/图例）。
+    // 新曲线生成后重置同帧对比自己的视图缩放/平移（不再借用 ssState，两个板块互不干扰）。
+    state.csChartZoom = 1; state.csChartPanX = 0; state.csChartPanY = 0;
+    ssDrawChart({ ctx: csSpeedCtx(), canvasId: 'csSpeedChart', legendId: 'csChartLegend' });
+    ['csExportTableBtn', 'csExportChartBtn', 'csExportImageBtn'].forEach(id => {
+      const b = document.getElementById(id);
+      if (b) b.disabled = false;
+    });
+    setP(100, '完成！');
+    setTimeout(() => { if (prog) prog.classList.add('hidden'); }, 1200);
+  } catch (e) {
+    if (label) label.textContent = '生成失败: ' + (e && e.message || e);
+    showAlert('生成失败', String(e && e.message || e));
+  } finally {
+    if (btn) btn.disabled = false;
+    try {
+      const isAndroid = /Android/i.test(navigator.userAgent);
+      if (isAndroid && window.NativeBridge?.cleanupSpeedFrames) window.NativeBridge.cleanupSpeedFrames();
+      else if (window.__TAURI__?.core) await window.__TAURI__.core.invoke('cleanup_speed_frames');
+    } catch (_) {}
+  }
+}
+
+// 导出：直接复用片段对比的导出实现，只传同帧对比的数据上下文与画布
+function csExportCSV() {
+  ssExportCSV({ ctx: csSpeedCtx(), fileName: 'ChronoSync-速度曲线.csv' });
+}
+function csExportSVG() {
+  ssExportChart({ ctx: csSpeedCtx(), canvasId: 'csSpeedChart', fileName: 'ChronoSync-速度曲线.svg' });
+}
+function csExportPNG() {
+  ssExportPNG({ canvasId: 'csSpeedChart', fileName: 'ChronoSync-速度曲线.png' });
+}
+
 
 // ===== 进度条工具 =====
 function setProgress(container, percent, label) {
@@ -1813,8 +2453,8 @@ async function analyzeVideos() {
     return;
   }
   
-  // 计算总帧数
-  const totalFrames = state.videos.length * 5; // 每个视频5帧
+  // 计算总帧数（与 extractFrames 的 MIN_CALIB_POINTS 一致）
+  const totalFrames = state.videos.length * 9; // 每个视频9个校准点
   let completedFrames = 0;
   
   // 创建固定进度条
@@ -1832,7 +2472,8 @@ async function analyzeVideos() {
     
     function onFrameComplete(videoName) {
       completedFrames++;
-      const pct = Math.round(5 + (completedFrames / totalFrames) * 85);
+      // 采样尝试数可能超过成功点数（OCR 失败/seek 跳过），封顶 90% 防止提前跑满
+      const pct = Math.min(90, Math.round(5 + (completedFrames / totalFrames) * 85));
       ssProgressTo(fillEl, pct);
       if (labelEl) labelEl.textContent = `正在分析帧...`;
     }
@@ -1849,11 +2490,12 @@ async function analyzeVideos() {
     try { csHistorySaveChronosync(); } catch (_) {}
     
     // 构建各视频偏移显示
+    const masterId = state.videos[0] && state.videos[0].id;
     const offsetSummary = state.videos.filter(v => state.frames[v.id] && state.frames[v.id].length >= 2)
-      .map((v, i) => {
+      .map(v => {
         const offset = state.offsets[v.id] || 0;
         const stem = escapeHTML(v.name.replace(/\.[^.]+$/, ''));
-        return i === 0 ? `${stem}: 基准` : `${stem}: +${offset.toFixed(3)}s`;
+        return v.id === masterId ? `${stem}: 基准` : `${stem}: ${offset >= 0 ? '+' : ''}${offset.toFixed(3)}s`;
       }).join(' | ');
     const hasData = state.videos.some(v => state.frames[v.id] && state.frames[v.id].length > 0);
     const completionMsg = hasData ? '分析完成！' : '分析完成，但未识别到有效数据';
@@ -1862,8 +2504,8 @@ async function analyzeVideos() {
     initSync();
   } catch (err) {
     console.error('分析失败:', err);
-    showAlert('分析失败', '帧对比分析过程中出错：' + err.message);
-    container.innerHTML = `<div class="no-match">分析失败: ${err.message}</div>`;
+    showAlert('分析失败', '帧对比分析过程中出错：' + (err && err.message || err));
+    container.innerHTML = `<div class="no-match">分析失败: ${err && err.message || err}</div>`;
   }
 }
 
@@ -1879,20 +2521,8 @@ function initSync() {
   // 使用所有视频，不再过滤
   const allVideos = state.videos;
   
-  let maxTime = -Infinity;
-  for (const v of allVideos) {
-    if (v.duration > maxTime) maxTime = v.duration;
-  }
-  
-  // 构建每个视频的偏移显示信息
-  const offsetInfo = allVideos.map((v, i) => {
-    const offset = state.offsets[v.id] || 0;
-    const hasOCR = state.frames[v.id] && state.frames[v.id].length > 0;
-    const label = i === 0 ? '基准' : `+${offset.toFixed(3)}s`;
-    const ocrBadge = hasOCR ? '' : ' ' + icon('alert') + '未识别';
-    return `<span class="offset-tag ${i === 0 ? 'base' : ''}">${v.name.replace(/\.[^.]+$/, '')}: ${label}${ocrBadge}</span>`;
-  }).join(' ');
-  
+  const maxTime = Math.max(0, ...allVideos.map(v => Number(v.duration) || 0));
+
   container.innerHTML = `
     <div class="sync-videos">
       ${allVideos.map((v, i) => `
@@ -2049,10 +2679,11 @@ function initSync() {
         video.src = v.url;
         video.preload = 'auto';
         let settled = false;
-        const done = () => { if (!settled) { settled = true; resolve(); } };
+        let loadTimer;
+        const done = () => { if (!settled) { settled = true; clearTimeout(loadTimer); resolve(); } };
         video.onloadeddata = done;
         video.onerror = () => { console.warn('视频加载失败:', v.name); showAlert('视频加载失败', '无法加载视频：' + v.name + '\n请检查文件是否损坏。'); done(); };
-        setTimeout(done, 15000);
+        loadTimer = setTimeout(done, 15000);
         try { video.load(); } catch(e) { console.warn('video.load() 异常:', e); showAlert('视频加载异常', '加载视频时出错：' + e.message); done(); }
       });
     });
@@ -2077,9 +2708,11 @@ function initSync() {
 // ===== 从滑块更新同步 =====
 function updateSyncFromSlider() {
   const slider = document.getElementById('timeSlider');
-  const time = parseFloat(slider.value);
-  
-  document.getElementById('timeDisplay').textContent = time.toFixed(1) + 's';
+  // 用户可能在延迟回调（500ms 后二次 seek）前返回主页，此时元素已移除
+  if (!slider) return;
+  const time = parseFloat(slider.value) || 0;
+  const display = document.getElementById('timeDisplay');
+  if (display) display.textContent = time.toFixed(1) + 's';
   
   // 同步所有视频
   state.videos.forEach((v, i) => {
@@ -2211,7 +2844,7 @@ async function exportVideo() {
   if (lowMemDevice && targetRes > 720) {
     targetRes = 720;
     const resSelect = document.getElementById('exportRes');
-    if (resSelect) resSelect.value = '720';
+    if (resSelect) resSelect.value = String(RESOPTIONS.indexOf(720));
   }
   const targetFps = FPSOPTIONS[document.getElementById('exportFps').value];
   const bitrateKey = document.querySelector('.bitrate-btn.active')?.dataset.val || 'normal';
@@ -2220,7 +2853,7 @@ async function exportVideo() {
   if (videoCount >= 4 && targetRes >= 1080) {
     targetRes = 720;
     const resSelect = document.getElementById('exportRes');
-    if (resSelect) resSelect.value = '720';
+    if (resSelect) resSelect.value = String(RESOPTIONS.indexOf(720));
   }
   const baseBitrate = 8_000_000;
   // 码率随合成画面的总像素数走：多路合成的每路都要保住单路 1080p 的码率密度，
@@ -2241,6 +2874,9 @@ async function exportVideo() {
     if (ve > maxEndTime) maxEndTime = ve;
   });
 
+  // 原生分支是否实际接管导出：只有接管时才在这里恢复 exporting；
+  // 纯网页路径必须保持 exporting=true，否则 WebCodecs 的 shouldCancel 会立即取消。
+  let nativeHandledExport = false;
   try {
     // ===== 导出前保障：原生模式下确保视频已持久化到磁盘 =====
     //（否则 allNative=false 会回退 wasm，wasm 抽帧里 canvas.toBlob 可能因 Tainted canvas 卡死）
@@ -2258,6 +2894,7 @@ async function exportVideo() {
     // ===== 原生分支优先：Tauri（选择保存位置 + 进度） =====
     const allNative = validVideos.every(v => v.nativePath);
     if (window.__TAURI__ && window.__TAURI__.core && allNative) {
+      nativeHandledExport = true;
       const segs = validVideos.map(v => {
         const offset = state.offsets[v.id] || 0;
         const start = Math.max(0.01, Math.min(v.duration - 0.01, exportStartTime + offset));
@@ -2337,6 +2974,7 @@ async function exportVideo() {
 
     // ===== 安卓原生分支：内置 ffmpeg 合成 =====
     if (ssNBOk && allNative) {
+      nativeHandledExport = true;
       const segs = validVideos.map(v => {
         const offset = state.offsets[v.id] || 0;
         const start = Math.max(0.01, Math.min(v.duration - 0.01, exportStartTime + offset));
@@ -2402,13 +3040,17 @@ async function exportVideo() {
     }
   } catch (err) {
     console.error('导出失败:', err);
-    showAlert('导出失败', '视频导出过程中出错：' + err.message);
-    progressEl.textContent = '导出失败: ' + err.message;
+    showAlert('导出失败', '视频导出过程中出错：' + (err && err.message || err));
+    progressEl.textContent = '导出失败: ' + (err && err.message || err);
   } finally {
-    // 原生导出成功路径是直接 return，没有这里按钮会永远停在"导出中"
-    exportBtn.disabled = false;
-    setBtnLabel(exportBtn, 'film', '导出视频');
-    state.exporting = false;
+    // 只有原生分支真正接管时才在这里恢复 exporting（原生成功是 return，靠 finally 恢复按钮）。
+    // 纯网页路径不进入原生分支，必须保持 exporting=true，直到下方 WebCodecs 完成，
+    // 否则 shouldCancel 会在第一帧就把导出取消。
+    if (nativeHandledExport) {
+      exportBtn.disabled = false;
+      setBtnLabel(exportBtn, 'film', '导出视频');
+      state.exporting = false;
+    }
   }
 
   // ===== WebCodecs 合成路径（仅纯网页 / 视频未持久化的原生环境；原生失败不再走这里）=====
@@ -2464,12 +3106,12 @@ async function exportVideo() {
     progressEl.dataset.state = 'done';
     progressEl.innerHTML = `${icon('check')} 导出完成 (WebCodecs, ${(mp4Blob.size / 1024 / 1024).toFixed(1)}MB MP4, ${inputs.length > 1 ? '合成' : '单路'}, ${elapsed}s)`;
   } catch (err) {
-    if (err.message === 'EXPORT_CANCELLED') {
+    if (String(err && err.message || err) === 'EXPORT_CANCELLED') {
       progressEl.textContent = '导出已取消';
     } else {
       console.error('导出失败:', err);
-      showAlert('导出失败', '视频导出过程中出错：' + err.message);
-      progressEl.textContent = '导出失败: ' + err.message;
+      showAlert('导出失败', '视频导出过程中出错：' + (err && err.message || err));
+      progressEl.textContent = '导出失败: ' + (err && err.message || err);
     }
   } finally {
     exportBtn.disabled = false;
@@ -2923,6 +3565,22 @@ function theilSenRegression(points) {
   return { slope: medianSlope, intercept: medianIntercept };
 }
 
+/**
+ * 稳健偏移回归：同一游戏的录屏，视频时间与游戏计时器应严格 1:1。
+ * 当拟合斜率与 1 的偏差在 1% 以内时，强制 slope=1、只用截距中位数，
+ * 避免个别 timer OCR 误读把斜率带偏（斜率误差会在远离中位点处放大成偏移误差）。
+ * 只有明显变速（剪辑/加速录像）才保留回归斜率。
+ */
+function robustOffsetRegression(points) {
+  const reg = theilSenRegression(points);
+  if (!reg) return null;
+  if (Math.abs(reg.slope - 1) <= 0.01) {
+    const intercepts = points.map(p => p.videoTime - p.timerValue).sort((a, b) => a - b);
+    return { slope: 1, intercept: intercepts[Math.floor(intercepts.length / 2)] };
+  }
+  return reg;
+}
+
 // ===== 核心算法：提取帧并OCR读取计时器（两阶段流水线） =====
 async function extractFrames(videoId, onFrameDone) {
   const v = state.videos.find(v => v.id === videoId);
@@ -2970,11 +3628,68 @@ async function extractFrames(videoId, onFrameDone) {
   const usableStart = duration * 0.05;
   const usableEnd = duration * 0.95;
   
-  const MIN_CALIB_POINTS = 5;
-  const MAX_SAMPLES = 30;
+  // 9 个点：单次 seek 的帧选择有 ±1 帧噪声（90fps 约 ±11ms），5 个点的中位数
+  // 仍会残留约 ±10ms 误差，表现为「每次都要手动微调一下」。9 个点可把噪声再降约 1/3。
+  const MIN_CALIB_POINTS = 9;
+  const MAX_SAMPLES = 40;
   const calibPoints = [];
   const usedTimes = new Set();
   
+  // seek 到指定时间并等待画面渲染完成，返回实际落点（失败返回 null）。
+  // 关键：多视频并行加载时，目标时间可能还没缓冲，浏览器会把 currentTime 钳制到 0；
+  // 此时若仍按请求时间记录校准点，会得到一批「时间全相同」的伪点，直接把偏移算废。
+  // 等一帧渲染：后台标签页 rAF 不触发时用短超时兜底，避免整个分析永久挂起
+  const nextFrame = () => new Promise(r => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; r(); } };
+    requestAnimationFrame(finish);
+    setTimeout(finish, 120);
+  });
+
+  async function seekTo(t) {
+    // 目标超出已缓冲范围时轮询等数据（progress/canplay 只作为提前唤醒，
+    // 每次唤醒都重新校验 seekable 是否真的覆盖了目标时间），最多 3 秒。
+    const isCovered = () => {
+      for (let k = 0; k < video.seekable.length; k++) {
+        if (t >= video.seekable.start(k) && t <= video.seekable.end(k) - 0.02) return true;
+      }
+      return false;
+    };
+    if (!isCovered()) {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && !isCovered()) {
+        await new Promise(resolve => {
+          let to;
+          const finish = () => {
+            clearTimeout(to);
+            video.removeEventListener('progress', finish);
+            video.removeEventListener('canplay', finish);
+            resolve();
+          };
+          to = setTimeout(finish, 100);
+          video.addEventListener('progress', finish);
+          video.addEventListener('canplay', finish);
+        });
+      }
+    }
+    video.pause();
+    video.currentTime = t;
+    await new Promise(resolve => {
+      // 先声明函数再注册定时器，避免 TDZ（ Cannot access 'finish' before initialization ）
+      let to;
+      const onSeeked = () => { clearTimeout(to); video.removeEventListener('seeked', onSeeked); resolve(); };
+      const finish = () => { clearTimeout(to); video.removeEventListener('seeked', onSeeked); resolve(); };
+      to = setTimeout(finish, 2000);
+      video.addEventListener('seeked', onSeeked, { once: true });
+    });
+    await nextFrame();
+    await nextFrame();
+    // 容差收紧到 0.1 秒（90fps 约 9 帧）：避免落在明显偏离的位置仍被当作有效校准点
+    if (Math.abs(video.currentTime - t) > 0.1) return null;
+    return video.currentTime;
+  }
+  
+  let seekFails = 0;
   for (let i = 0; i < MAX_SAMPLES && calibPoints.length < MIN_CALIB_POINTS; i++) {
     // 随机采样
     let time;
@@ -2988,44 +3703,43 @@ async function extractFrames(videoId, onFrameDone) {
       }
     }
     if (time === undefined) continue;
+    // 进度按采样尝试计数（seek 跳过也算一次），避免进度条卡住
+    if (onFrameDone) onFrameDone(i + 1);
     
-    // 先暂停，再seek
-    video.pause();
-    video.currentTime = time;
-    
-    // 等待seeked + 2次requestAnimationFrame确保渲染
-    await new Promise(resolve => {
-      const to = setTimeout(resolve, 2000);
-      const onSeeked = () => { clearTimeout(to); resolve(); };
-      video.addEventListener('seeked', onSeeked, { once: true });
-    });
-    await new Promise(r => requestAnimationFrame(r));
-    await new Promise(r => requestAnimationFrame(r));
-    
+    // 记录「实际读到的帧」的时间：seeked 后 video.currentTime 是解码帧的真实位置。
+    // 重试会 seek 到 time+0.05，若仍用 time 记录 videoTime，每个重试点都会引入
+    // 50ms 系统误差 —— 表现为自动对齐总差一点、每次都要手动微调。
+    let usedTime = await seekTo(time);
+    if (usedTime === null) {
+      console.warn('[extractFrames] seek 未生效，跳过该样本:', v.name, time.toFixed(2));
+      // 连续多次 seek 失败说明该视频无法按时间定位（媒体未加载/损坏），
+      // 提前收手，避免 40 次 × 3 秒等待把「分析」卡上两分钟
+      if (++seekFails >= 4) {
+        console.warn('[extractFrames] 连续 seek 失败，放弃该视频的校准:', v.name);
+        break;
+      }
+      continue;
+    }
+    seekFails = 0;
     // 尝试当前帧
     let result = await readTimerValue(video, region);
     
-    // 如果失败，重试 time + 0.05s
+    // 如果失败，从实际落点往前挪 0.05s 重试（不超出有效采样区间）
     if (result.value === null) {
-      const retryTime = Math.min(time + 0.05, duration - 0.01);
-      video.currentTime = retryTime;
-      await new Promise(resolve => {
-        const to = setTimeout(resolve, 2000);
-        const onSeeked = () => { clearTimeout(to); resolve(); };
-        video.addEventListener('seeked', onSeeked, { once: true });
-      });
-      await new Promise(r => requestAnimationFrame(r));
-      await new Promise(r => requestAnimationFrame(r));
-      const retry = await readTimerValue(video, region);
-      if (retry.value !== null) result = retry;
+      const retryTime = Math.min((usedTime != null ? usedTime : time) + 0.05, usableEnd, duration - 0.01);
+      const retryUsed = await seekTo(retryTime);
+      if (retryUsed !== null) {
+        const retry = await readTimerValue(video, region);
+        if (retry.value !== null) {
+          result = retry;
+          usedTime = retryUsed;   // 重试成功：videoTime 跟随实际重试位置
+        }
+      }
     }
     
-    // 更新进度
-    if (onFrameDone) onFrameDone(i + 1);
-    
     if (result.value !== null) {
-      calibPoints.push({ videoTime: time, timerValue: result.value });
-      console.log(`[extractFrames] ✓ 点${calibPoints.length}: time=${time.toFixed(2)}s, timer=${result.value}s`);
+      calibPoints.push({ videoTime: usedTime, timerValue: result.value });
+      console.log(`[extractFrames] ✓ 点${calibPoints.length}: time=${usedTime.toFixed(2)}s, timer=${result.value}s`);
     }
   }
   
@@ -3044,12 +3758,26 @@ async function extractFrames(videoId, onFrameDone) {
 
 // ===== 计算最佳偏移（纯OCR + Theil-Sen回归 + 中位数timer值偏移）=====
 async function calculateBestOffset() {
+  // 函数入口先清掉上一次分析的偏移：任何早退分支（视频不足/回归失败）都不会残留过期值。
+  for (const v of state.videos) state.offsets[v.id] = 0;
+  // 至少 5 个点才做回归：2-3 点时 Theil-Sen 斜率就是两点连线，单次 OCR 误读即可带偏整条曲线。
+  // 不足 5 点的视频本次不参与对齐（其 offset 保持 0，由用户人工微调或重新分析）。
+  const MIN_POINTS_FOR_REGRESSION = 5;
   const videos = state.videos.filter(v => {
     const pts = state.frames[v.id];
-    if (!pts || pts.length < 2) {
+    if (!pts || pts.length < MIN_POINTS_FOR_REGRESSION) {
       if (pts && pts.length > 0) {
-        console.warn('[calculateBestOffset] Skipping', v.name, `- only ${pts.length} calibration points`);
+        console.warn('[calculateBestOffset] Skipping', v.name, `- only ${pts.length} calibration points (need ≥${MIN_POINTS_FOR_REGRESSION})`);
       }
+      return false;
+    }
+    // 计时器跨度按视频时长自适应：短片段不强制 2 秒跨度，避免全部被过滤。
+    // 90fps 下 0.8 秒已有 72 帧，足够区分；低于 0.8 秒的跨度则回归无意义。
+    const vals = pts.map(p => p.timerValue);
+    const spread = Math.max(...vals) - Math.min(...vals);
+    const minSpread = Math.min(2, (Number(v.duration) || 30) * 0.05);
+    if (spread < minSpread) {
+      console.warn('[calculateBestOffset] Skipping', v.name, `- timer spread too small (${spread.toFixed(2)}s < ${minSpread.toFixed(2)}s)`);
       return false;
     }
     return true;
@@ -3066,22 +3794,30 @@ async function calculateBestOffset() {
   
   const base = videos[0];
   const basePoints = state.frames[base.id];
-  const baseReg = theilSenRegression(basePoints);
+  const baseReg = robustOffsetRegression(basePoints);
   
   if (!baseReg) {
     state.bestOffset = 0;
     return;
   }
   
-  // 收集所有 timer 值，取中位数作为参考点（避免外推到 T=0）
-  const allTimerValues = basePoints.map(p => p.timerValue);
+  // 收集所有入选视频的 timer 值，循环外一次性算全局中位数作为参考点：
+  // 之前在每个循环里累加重排，导致不同目标视频用了不同的参考 timer，
+  // slope 偏离 1 时算出的 offset 不可比。
+  // 先用原始点收集（离群过滤在循环内做），全局参考点不随过滤结果漂移。
+  const allTimerValues = [];
+  videos.forEach(v => {
+    (state.frames[v.id] || []).forEach(p => allTimerValues.push(p.timerValue));
+  });
+  allTimerValues.sort((a, b) => a - b);
+  const medianTimer = allTimerValues[Math.floor(allTimerValues.length / 2)];
   
   for (let i = 1; i < videos.length; i++) {
     const target = videos[i];
     let points = state.frames[target.id];
     
     // 第一轮：初步回归
-    let reg = theilSenRegression(points);
+    let reg = robustOffsetRegression(points);
     if (!reg) continue;
     
     // 离群值过滤：移除残差 > 1.5秒的点（更严格）
@@ -3094,19 +3830,13 @@ async function calculateBestOffset() {
       
       if (filtered.length >= 2 && filtered.length < points.length) {
         points = filtered;
-        reg = theilSenRegression(points);
+        reg = robustOffsetRegression(points);
         if (!reg) continue;
       }
     }
     
-    // 收集目标视频的 timer 值取中位数
-    allTimerValues.push(...points.map(p => p.timerValue));
-    
-    // 在中位数 timer 值处计算偏移（而非 T=0 外推）
+    // 在全局中位数 timer 值处计算偏移（而非 T=0 外推）
     // offset(T) = targetReg(T) - baseReg(T)
-    allTimerValues.sort((a, b) => a - b);
-    const medianTimer = allTimerValues[Math.floor(allTimerValues.length / 2)];
-    
     const baseTimeAtMedian = baseReg.slope * medianTimer + baseReg.intercept;
     const targetTimeAtMedian = reg.slope * medianTimer + reg.intercept;
     const offset = targetTimeAtMedian - baseTimeAtMedian;
@@ -3114,23 +3844,43 @@ async function calculateBestOffset() {
     state.offsets[target.id] = offset;
   }
   
-  // 第二轮：对所有已计算偏移做一致性校验
-  // 如果某个偏移与其他视频的偏移差异过大，重新基于整体中位数调整
-  const allOffsets = Object.values(state.offsets).filter(o => o !== 0);
-  if (allOffsets.length > 1) {
-    allOffsets.sort((a, b) => a - b);
-    const medianOffset = allOffsets[Math.floor(allOffsets.length / 2)];
-    const mad = allOffsets.reduce((sum, o) => sum + Math.abs(o - medianOffset), 0) / allOffsets.length;
-    
-    for (let i = 1; i < videos.length; i++) {
-      const vid = videos[i];
+  // 播放链路固定以 state.videos[0] 为 master（其 offset 恒为 0）。若第一个视频因
+  // 校准点不足被过滤，上面算出的偏移都相对 base，必须整体换算到 master 坐标系，
+  // 否则自动对齐会整体错位（用户只能手动补一个大偏移）。
+  const master = state.videos[0];
+  if (base.id !== master.id) {
+    const masterPts = state.frames[master.id] || [];
+    // master 被过滤通常就是点数不足（1-2 点），其单点回归不可信。
+    // 只有 master 有足够点数时才做整体坐标系换算，否则保留相对 base 的偏移并提示用户。
+    const masterReg = masterPts.length >= 3 ? robustOffsetRegression(masterPts) : null;
+    if (masterReg) {
+      const refTimer = medianTimer;
+      const shift = (masterReg.slope * refTimer + masterReg.intercept) -
+                    (baseReg.slope * refTimer + baseReg.intercept);
+      for (const vid of videos) {
+        if (vid.id === base.id) continue;
+        if (state.offsets[vid.id] !== undefined) state.offsets[vid.id] -= shift;
+      }
+      state.offsets[base.id] = -shift;
+      console.warn('[calculateBestOffset] master 校准点不足，偏移已换算到 master 坐标系，shift=', shift.toFixed(3));
+    } else {
+      console.warn('[calculateBestOffset] master 校准点不足且不可靠，未做坐标系换算；建议重新分析以确保基准准确');
+    }
+  }
+  state.offsets[master.id] = 0;
+  
+  // 第二轮：对所有已计算偏移做一致性校验（排除 master 本身；合法偏移恰好为 0 的也要纳入）
+  // 注意：偏移是相对 master 的绝对量，不同视频本就可能有不同值（真实错开），
+  // 因此这里只告警、不自动改值——自动向中位数拉齐会破坏真实存在的偏移差。
+  const others = state.videos.filter(v => v.id !== master.id && state.offsets[v.id] !== undefined);
+  if (others.length > 2) {
+    const vals = others.map(v => state.offsets[v.id]).sort((a, b) => a - b);
+    const medianOffset = vals[Math.floor(vals.length / 2)];
+    const mad = vals.reduce((sum, o) => sum + Math.abs(o - medianOffset), 0) / vals.length;
+    for (const vid of others) {
       const currentOffset = state.offsets[vid.id];
-      if (currentOffset === undefined) continue;
-      
       if (Math.abs(currentOffset - medianOffset) > Math.max(2.0, mad * 3)) {
-        console.warn(`[calculateBestOffset] ${vid.name}: offset ${currentOffset.toFixed(3)}s is outlier (median=${medianOffset.toFixed(3)}s, mad=${mad.toFixed(3)}s), adjusting...`);
-        // 对离群值做加权修正：向中位数靠拢
-        state.offsets[vid.id] = currentOffset * 0.3 + medianOffset * 0.7;
+        console.warn(`[calculateBestOffset] ${vid.name}: offset ${currentOffset.toFixed(3)}s 与其他视频差异较大 (median=${medianOffset.toFixed(3)}s)，保留原值，请人工确认`);
       }
     }
   }
@@ -3167,7 +3917,7 @@ const ssState = {
   scanning: false,         // 扫描进行中标志
   exporting: false,        // 视频导出进行中标志
   trimming: false,         // 片段裁剪进行中标志（裁剪期间禁止播放）
-  ocrTest: { history: [], engine: 'ppocr', videoId: null, frames: [], kind: 'speed' }
+  ocrTest: { history: [], engine: 'ppocr', videoId: null, frames: [], kind: 'speed', videos: [] }
 };
 
 // ===== SpeedScope 初始化 =====
@@ -3203,6 +3953,7 @@ function ssSetupUpload() {
 
   input.addEventListener('change', e => {
     ssHandleFiles(e.target.files);
+    e.target.value = '';
   });
 }
 
@@ -3390,7 +4141,9 @@ function ssGoToStep(step) {
 // ===== SpeedScope 速度单位设置 =====
 function ssSetSpeedUnit(unit) {
   ssState.speedUnit = unit;
-  document.querySelectorAll('.ss-unit-inline-btn').forEach(btn => {
+  // 限定片段对比作用域：两个板块共用 .ss-unit-inline-btn 类，
+  // 全局选取会误改同帧对比的单位按钮高亮（其 state.speedUnit 并未变）
+  document.querySelectorAll('#page-speedscope .ss-unit-inline-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.unit === unit);
   });
   if (Object.keys(ssState.scanResults).length > 0) {
@@ -3984,6 +4737,9 @@ async function ssAnalyzeVideos() {
   });
   if (missing.length > 0) {
     container.innerHTML = `<div class="no-match">以下视频未完成区域选择：${missing.map(v => escapeHTML(v.name)).join(', ')}</div>`;
+    // 早退也要恢复状态，否则 scanning 永久为 true、分析按钮永久禁用
+    ssState.scanning = false;
+    if (analyzeBtn) analyzeBtn.disabled = false;
     return;
   }
 
@@ -4025,53 +4781,6 @@ async function ssAnalyzeVideos() {
     if (ssProgressFill) ssProgressFill.style.display = 'none';
     if (ssProgressLabel) ssProgressLabel.style.display = 'none';
   };
-
-  /**
-   * 从 MP4 文件元数据精确读取 fps（首选）。
-   * mp4box 解析 moov 的 videoTracks[0]：fps = nb_samples / (duration / timescale)。
-   * 不依赖视频播放/帧回调 —— 后台标签页或隐藏播放时帧回调稀疏，
-   * 用 requestVideoFrameCallback 的 mediaTime 差值会算出 1fps 这种失真值。
-   * 实测：90fps 视频元数据读出 89.88/90，与 ffprobe 一致。
-   */
-  async function detectFpsFromMetadata(v) {
-    if (typeof MP4Box === 'undefined') return 0;
-    // mp4box 需要 Blob/ArrayBuffer；v.file 是上传的 File 对象，原生路径则 fetch blob url
-    let blob = v.file;
-    if (!blob && v.url) {
-      try { blob = await (await fetch(v.url)).blob(); } catch (_) { return 0; }
-    }
-    if (!blob || (blob.size || 0) < 1024) return 0;
-    let mp4 = null;
-    try {
-      mp4 = MP4Box.createFile();
-      let info = null, err = null;
-      mp4.onReady = i => { info = i; };
-      mp4.onError = e => { err = e; };
-      // 只喂前面一段（moov 在头部时足够）；失败再整文件喂一次（moov 在尾部）
-      const CHUNK = 4 * 1024 * 1024;
-      const feed = async (limit) => {
-        for (let off = 0; off < limit; off += CHUNK) {
-          const ab = await blob.slice(off, Math.min(off + CHUNK, limit)).arrayBuffer();
-          ab.fileStart = off;
-          mp4.appendBuffer(ab);
-        }
-        mp4.flush();
-      };
-      await feed(Math.min(blob.size, 4 * CHUNK));
-      if (!info && !err && blob.size > 4 * CHUNK) await feed(blob.size);
-      if (err || !info || !info.videoTracks || !info.videoTracks.length) return 0;
-      const vt = info.videoTracks[0];
-      const nb = vt.nb_samples || 0;
-      const dur = vt.duration || 0, ts = vt.timescale || 0;
-      if (!nb || !dur || !ts) return 0;
-      const fps = nb / (dur / ts);
-      return (fps >= 1 && fps <= 240) ? Math.round(fps * 100) / 100 : 0;
-    } catch (_) {
-      return 0;
-    } finally {
-      try { if (mp4) mp4.releaseUsedBytes && mp4.releaseUsedBytes(); } catch (_) {}
-    }
-  }
 
   async function detectFps(v) {
     if (v.fps && v.fps > 1) return v.fps;
@@ -4187,12 +4896,18 @@ async function ssAnalyzeVideos() {
     ssDisplaySegmentComparison();
 
   } catch (err) {
+    // 用户主动返回主页中断扫描（ABORT）属于正常取消，不弹误导性的「分析失败」
+    if (String(err && err.message || err) === 'ABORT') {
+      console.log('[SpeedScope] 扫描已被用户取消');
+      return;
+    }
     console.error('SpeedScope 分析失败:', err);
-    showAlert('分析失败', '速度曲线分析过程中出错：' + err.message);
-    container.innerHTML = `<div class="no-match">分析失败: ${err.message}</div>`;
+    showAlert('分析失败', '速度曲线分析过程中出错：' + (err && err.message || err));
+    container.innerHTML = `<div class="no-match">分析失败: ${err && err.message || err}</div>`;
     // 失败时隐藏图表和导出，只保留错误文字
     if (segmentChartContainer) { segmentChartContainer.classList.add('hidden'); segmentChartContainer.style.display = 'none'; }
-    if (exportBtns) { exportBtns.classList.add('hidden'); exportBtns.style.display = 'none'; }
+    const exportBtnsErr = document.querySelector('#page-speedscope .ss-export-btns');
+    if (exportBtnsErr) { exportBtnsErr.classList.add('hidden'); exportBtnsErr.style.display = 'none'; }
     const exportSectionErr = document.getElementById('ssExportVideoSection');
     if (exportSectionErr) { exportSectionErr.classList.add('hidden'); exportSectionErr.style.display = 'none'; }
   } finally {
@@ -4601,6 +5316,7 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
       let endLoT = null;   // 最后一个可读且 <= rangeEnd 的采样时间
       let endHiT = null;   // 第一个可读且 > rangeEnd 的采样时间
       let prevVal = null;
+      let prevT = null;
       t = startTime;
       while (t <= duration && endHiT === null) {
         checkAbort();
@@ -4608,14 +5324,16 @@ async function ssScanVideoSegments(fillEl, labelEl, startPct, endPct, progressFn
         if (p !== null) {
           if (p <= rangeEnd) {
             endLoT = t;
-            // 插值跳跃：单调上升时按「距 rangeEnd 的值差 ÷ 平均斜率」跳到边界附近
+            // 插值跳跃：单调上升时按「距 rangeEnd 的值差 ÷ 真实平均斜率」跳到边界附近
             // （上限 3s 防斜率失真；落点不可读时仍按固定步进兜底）
             if (prevVal !== null && p > prevVal) {
-              const slope = (p - prevVal) / Math.max(0.5, t - (t - 2));
+              const dt = prevT === null ? 2 : (t - prevT);
+              const slope = (p - prevVal) / Math.max(0.5, dt);
               const jump = Math.min(3, Math.max(0, (rangeEnd - p) / Math.max(1e-6, slope)));
               if (jump >= 1) t += jump - 2; // 抵消本轮固定的 +2
             }
             prevVal = p;
+            prevT = t;
           } else { endHiT = t; break; }
         }
         t += 2;
@@ -5123,6 +5841,53 @@ function ssGetCachedVideo(v) {
 
 // ===== 全量速度扫描（逐帧提取 timer + speed，用于生成速度曲线）=====
 // 进度从 startPct 单调递增到 endPct（跨视频不后退）
+/**
+ * 从 MP4 文件元数据精确读取 fps（首选）。
+ * mp4box 解析 moov 的 videoTracks[0]：fps = nb_samples / (duration / timescale)。
+ * 不依赖视频播放/帧回调 —— 后台标签页或隐藏播放时帧回调稀疏，
+ * 用 requestVideoFrameCallback 的 mediaTime 差值会算出 1fps 这种失真值。
+ * 实测：90fps 视频元数据读出 89.88/90，与 ffprobe 一致。
+ */
+async function detectFpsFromMetadata(v) {
+  if (typeof MP4Box === 'undefined') return 0;
+  // mp4box 需要 Blob/ArrayBuffer；v.file 是上传的 File 对象，原生路径则 fetch blob url
+  let blob = v.file;
+  if (!blob && v.url) {
+    try { blob = await (await fetch(v.url)).blob(); } catch (_) { return 0; }
+  }
+  if (!blob || (blob.size || 0) < 1024) return 0;
+  let mp4 = null;
+  try {
+    mp4 = MP4Box.createFile();
+    let info = null, err = null;
+    mp4.onReady = i => { info = i; };
+    mp4.onError = e => { err = e; };
+    // 只喂前面一段（moov 在头部时足够）；失败再整文件喂一次（moov 在尾部）
+    const CHUNK = 4 * 1024 * 1024;
+    const feed = async (limit) => {
+      for (let off = 0; off < limit; off += CHUNK) {
+        const ab = await blob.slice(off, Math.min(off + CHUNK, limit)).arrayBuffer();
+        ab.fileStart = off;
+        mp4.appendBuffer(ab);
+      }
+      mp4.flush();
+    };
+    await feed(Math.min(blob.size, 4 * CHUNK));
+    if (!info && !err && blob.size > 4 * CHUNK) await feed(blob.size);
+    if (err || !info || !info.videoTracks || !info.videoTracks.length) return 0;
+    const vt = info.videoTracks[0];
+    const nb = vt.nb_samples || 0;
+    const dur = vt.duration || 0, ts = vt.timescale || 0;
+    if (!nb || !dur || !ts) return 0;
+    const fps = nb / (dur / ts);
+    return (fps >= 1 && fps <= 240) ? Math.round(fps * 100) / 100 : 0;
+  } catch (_) {
+    return 0;
+  } finally {
+    try { if (mp4) mp4.releaseUsedBytes && mp4.releaseUsedBytes(); } catch (_) {}
+  }
+}
+
 async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
   await ocrInitOrThrow();
 
@@ -5308,107 +6073,76 @@ async function ssFullSpeedScan(fillEl, labelEl, startPct, endPct, progressFn) {
       throw new Error('抽帧超时已取消（30 秒无响应）');
     }
 
-    // 3. 并行 OCR 所有帧（多视频同步推进）
-    const maxSteps = Math.max(...allJobState.map(j => j.timestamps.length));
+    // 3. 批量拼接并行 OCR（speed）+ timer 抽样推算
+    // 逐帧 OCR 每帧都要跑一遍检测（det）；拼接成网格图后 det 只跑 4 次，
+    // 识别由 OCR worker 池并行分摊，整体快 1.6~2 倍（原型实测：38 帧约 4.5s，150 帧约 21s）。
+    const loadFrameImage = (vi, idx) => new Promise((resolve, reject) => {
+      const frameName = `v${vi}_${String(idx + 1).padStart(4, '0')}.jpg`;
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error(`Image load failed: ${frameName}`));
+      if (isAndroid) {
+        // Android WebView 是 https 源，禁止 file:// 图片，改由原生桥读成 data URL
+        const dataUrl = (window.NativeBridge && typeof window.NativeBridge.readSpeedFrameBase64 === 'function')
+          ? window.NativeBridge.readSpeedFrameBase64(frameName) : '';
+        if (!dataUrl) { reject(new Error(`Image load failed: ${frameName}`)); return; }
+        im.src = dataUrl;
+      } else {
+        // 桌面 Tauri：本机绝对路径必须经 asset 协议转换，直接赋值会加载失败
+        const abs = `${speedFramesDir}/${frameName}`;
+        try { im.src = window.__TAURI__.core.convertFileSrc(abs); }
+        catch (_) { im.src = abs; }
+      }
+    });
 
-    // 比例推进：每个视频都把同一个 step 映射到自己采样序列的对应比例位置。
-    // 这样两条曲线在任意时刻都处于各自的同一进度，不会出现一条已经跑完、另一条还差一截。
-    const idxFor = (job, step) => {
-      const n = job.timestamps.length;
-      if (n <= 1) return 0;
-      return Math.round(step * (n - 1) / Math.max(1, maxSteps - 1));
-    };
+    for (const job of allJobState) {
+      if (!job.extractOk || job.timestamps.length === 0) continue;
+      checkAbort();
+      const N = job.timestamps.length;
+      const load = (idx) => loadFrameImage(job.vi, idx);
 
-    for (let step = 0; step < maxSteps; step++) {
+      // speed：所有帧拼接后并行识别
+      const speeds = await ssBatchOcrSpeedFromImages(job, load, (frac) => {
+        setProgress(mapOcr(frac * 0.85), `识别速度 ${job.v.name}（${N} 点）…`);
+      });
       checkAbort();
 
-      // 所有视频并行处理当前帧
-      await Promise.all(allJobState.map(async (job) => {
-        const { v, vi, regions, startTime, endTime, fps, timestamps, fineResults } = job;
-        if (!job.extractOk || timestamps.length === 0) return;
+      // timer：抽样 3 帧识别 + 线性推算（速度曲线只用 speed，timer 供纠错面板）
+      setProgress(mapOcr(0.9), `识别计时 ${job.v.name}…`);
+      const timers = await ssEstimateTimerValues(job, load);
 
-        const idx = idxFor(job, step);
-        if (idx <= job.lastIdx) return;   // 采样点较少的视频同一步会重复命中同一帧
-        job.lastIdx = idx;
-
-        const time = timestamps[idx];
-        const fNum = Math.round(time * fps);
-        // 原生抽帧输出 JPEG（缩放到 ≤960px），比 PNG 编码/解码快一个量级
-        const frameName = `v${vi}_${String(idx + 1).padStart(4, '0')}.jpg`;
-        const framePath = `${speedFramesDir}/${frameName}`;
-
-        // 加载帧图 → canvas → OCR
-        try {
-          const img = await new Promise((resolve, reject) => {
-            const im = new Image();
-            im.onload = () => resolve(im);
-            im.onerror = () => reject(new Error(`Image load failed: ${framePath}`));
-            if (isAndroid) {
-              // Android WebView 页面是 https 源，禁止加载 file:// 图片（会把所有帧判为 OCR 失败 →
-              // 速度曲线「暂无速度数据」）。改由原生桥把抽出的 JPEG 读成 data URL 加载。
-              const dataUrl = (window.NativeBridge && typeof window.NativeBridge.readSpeedFrameBase64 === 'function')
-                ? window.NativeBridge.readSpeedFrameBase64(frameName) : '';
-              if (!dataUrl) { reject(new Error(`Image load failed: ${framePath}`)); return; }
-              im.src = dataUrl;
-            } else {
-              im.src = framePath;
-            }
-          });
-
-          const timerResult = await ssOcrReadRegionFromImage(img, regions.timer, 'timer', v);
-          const speedResult = await ssOcrReadRegionFromImage(img, regions.speed, 'speed', v);
-
-          let timerVal = ssParseTimerText(timerResult.value);
-          let speedVal = ssParseSpeedText(speedResult.value);
-
-          if (fineResults.length < 2) {
-            console.log(`[全量扫描] ${v.name} 帧${fNum}: raw="${speedResult.raw}" value="${speedResult.value}" speedVal=${speedVal}`);
+      // 组装每帧结果（speed 为 null 的帧标记 ocrFailed，图表会过滤）
+      job.fineResults = job.timestamps.map((time, idx) => {
+        const speedVal = speeds[idx];
+        const timerVal = timers[idx];
+        return {
+          i: Math.round(time * job.fps),
+          frameData: {
+            time: time - job.startTime,
+            rawTime: time,
+            distance: 0,
+            speed: speedVal,
+            timerVal: timerVal,
+            timerText: timerVal != null ? timerVal.toFixed(3) : '',
+            speedText: speedVal != null ? String(speedVal) : '',
+            distText: '',
+            speedThumb: null,
+            timerThumb: null,
+            ...(speedVal === null ? { ocrFailed: true } : {}),
           }
-
-          fineResults.push({
-            i: fNum, frameData: {
-              time: time - startTime, rawTime: time,
-              distance: 0, speed: speedVal ?? 0, timerVal: timerVal,
-              timerText: timerResult.value || '', speedText: speedResult.value || '', distText: '',
-              speedThumb: null, timerThumb: null
-            }
-          });
-        } catch (e) {
-          console.warn(`[全量扫描] ${v.name} 帧${fNum} OCR 失败:`, e && e.message || e);
-          fineResults.push({
-            i: fNum, frameData: {
-              time: time - startTime, rawTime: time,
-              distance: 0, speed: null, timerVal: null,
-              timerText: '', speedText: '', distText: '',
-              speedThumb: null, timerThumb: null, ocrFailed: true
-            }
-          });
-        }
-      }));
-
-      // 所有视频完成当前帧后，统一更新 speedData 并刷新图表
-      for (const job of allJobState) {
-        job.fineResults.sort((a, b) => a.i - b.i);
-        ssState.scanResults[job.v.id].frames = job.fineResults.map(r => r.frameData);
-        ssState.speedData[job.v.id] = ssState.scanResults[job.v.id].frames;
-      }
-
-      // 进度：取所有视频中进度最慢的那个（比例推进下它们基本一致）
-      const slowestPct = allJobState.reduce((min, job) => {
-        const n = Math.max(1, job.timestamps.length - 1);
-        return Math.min(min, Math.max(0, job.lastIdx) / n);
-      }, 1);
-      setProgress(mapOcr(slowestPct), `FFmpeg识别速度: ${allJobState.map(j => j.v.name).join('+')}`);
-
-      const nowDraw = performance.now();
-      if (nowDraw - _ssLastLiveDraw >= 70 || step === maxSteps - 1) {
-        _ssLastLiveDraw = nowDraw;
-        try {
-          const chartContainer = document.getElementById('ss-segmentChartContainer');
-          if (chartContainer && chartContainer.style.display !== 'none') ssDrawChart({ filterZeroSpeed: true });
-        } catch (_) {}
-      }
+        };
+      });
+      job.fineResults.sort((a, b) => a.i - b.i);
+      ssState.scanResults[job.v.id].frames = job.fineResults.map(r => r.frameData);
+      ssState.speedData[job.v.id] = ssState.scanResults[job.v.id].frames;
+      setProgress(mapOcr(1), `FFmpeg识别速度: ${allJobState.map(j => j.v.name).join('+')}`);
     }
+
+    // 全部完成后统一重绘一次图表
+    try {
+      const chartContainer = document.getElementById('ss-segmentChartContainer');
+      if (chartContainer && chartContainer.style.display !== 'none') ssDrawChart({ filterZeroSpeed: true });
+    } catch (_) {}
 
     // 清理临时文件
     try {
@@ -5626,6 +6360,157 @@ async function ssOcrReadRegionFromImage(img, region, kind, videoMeta) {
   return { value, raw, confidence };
 }
 
+/**
+ * 批量拼接 OCR：把一个视频所有采样帧的「速度区域」裁出来，拼成 4 张网格图，
+ * 交给 OCR worker 池并行识别，再按网格位置切分回各帧。
+ * 原理：逐帧 OCR 每帧都要跑一遍检测（det）；拼接后 det 只跑 4 次，
+ * rec 由 4 个 worker 并行分摊，整体快 1.6~2 倍（原型实测 38 帧约 4.5s）。
+ * @param job 扫描任务 { vi, regions, timestamps }
+ * @param loadImage (idx) => Promise<HTMLImageElement> 按采样点下标加载抽出的帧图
+ * @param onProgress (frac) => void
+ * @returns Promise<Array<number|null>> 每个采样点的速度值
+ */
+/**
+ * 通用：把已裁剪好的 strips 分批拼接成网格图，用 OCR worker 池并行识别，
+ * 再按网格坐标切回每个 strip 的速度值。每批最多 40 帧（安卓大图会超时）。
+ * @returns Promise<Array<number|null>>
+ */
+async function ssBatchOcrStripsCore(strips, FW, FH, onProgress) {
+  const N = strips.length;
+  const speeds = new Array(N).fill(null);
+  const COLS = 5, GROUPS = 4, BATCH = 40;
+  for (let base = 0; base < N; base += BATCH) {
+    const batchN = Math.min(BATCH, N - base);
+    const PER = Math.ceil(batchN / GROUPS);
+    const groups = [];
+    for (let g = 0; g < GROUPS; g++) {
+      const start = g * PER;
+      const n = Math.min(PER, batchN - start);
+      if (n <= 0) break;
+      const rows = Math.ceil(n / COLS);
+      const c = document.createElement('canvas');
+      c.width = FW * COLS; c.height = FH * rows;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, c.width, c.height);
+      for (let k = 0; k < n; k++) {
+        const s = strips[base + start + k];
+        if (s) ctx.drawImage(s, (k % COLS) * FW, Math.floor(k / COLS) * FH);
+      }
+      groups.push({ canvas: c, cols: COLS, rows, start, n });
+    }
+    if (!groups.length) continue;
+    // allSettled：单组超时/失败只丢弃该组，不影响同批其它组（Promise.all 会整批丢 40 帧）
+    const settled = await Promise.allSettled(groups.map(g => ssPredictCanvas(g.canvas, 45000)));
+    settled.forEach((outcome, gi) => {
+      if (outcome.status !== 'fulfilled') {
+        console.warn('[OCR] 拼接组识别失败，该组帧保留空值:', outcome.reason && outcome.reason.message || outcome.reason);
+        return;
+      }
+      const res = outcome.value;
+      const g = groups[gi];
+      const items = (res && res[0] && res[0].items) || [];
+      for (const it of items) {
+        const poly = it.poly || [];
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const p of poly) {
+          const x = Array.isArray(p) ? p[0] : p.x;
+          const y = Array.isArray(p) ? p[1] : p.y;
+          if (x < x0) x0 = x; if (x > x1) x1 = x;
+          if (y < y0) y0 = y; if (y > y1) y1 = y;
+        }
+        // poly 为空时 cx/cy 会是 NaN，比较全部为 false 会绕过边界检查，
+        // 导致 speeds[NaN] = val 污染数组——显式拦截
+        if (x0 === Infinity) continue;
+        const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        if (!isFinite(cx) || !isFinite(cy)) continue;
+        const col = Math.floor(cx / FW), row = Math.floor(cy / FH);
+        if (col < 0 || col >= g.cols || row < 0 || row >= g.rows) continue;
+        const k = row * g.cols + col;
+        if (k < 0 || k >= g.n) continue;
+        const idx = base + g.start + k;
+        if (idx < 0 || idx >= N) continue;
+        const val = ssParseSpeedText(it.text);
+        if (val !== null && speeds[idx] === null) speeds[idx] = val;
+      }
+    });
+    // 释放本批拼接 canvas 的 backing store（安卓WebVM 长视频内存敏感）
+    groups.forEach(g => { g.canvas.width = 0; g.canvas.height = 0; });
+    if (onProgress) onProgress(Math.min(1, (base + batchN) / Math.max(1, N)));
+  }
+  // 释放裁剪 strip canvas（调用方不再复用）
+  strips.forEach(s => { if (s) { s.width = 0; s.height = 0; } });
+  return speeds;
+}
+
+async function ssBatchOcrSpeedFromImages(job, loadImage, onProgress) {
+  const { regions, timestamps } = job;
+  const N = timestamps.length;
+  const FW = 196, FH = 76;
+  const speeds = new Array(N).fill(null);
+  // 1. 加载并裁剪每帧速度区域（固定尺寸，保证拼接图内文字大小一致）
+  const strips = [];
+  for (let idx = 0; idx < N; idx++) {
+    try {
+      const img = await loadImage(idx);
+      const vw = img.naturalWidth || img.width;
+      const vh = img.naturalHeight || img.height;
+      const { rx, ry, rw, rh } = ssRegionToPixels(vw, vh, regions.speed);
+      const c = document.createElement('canvas');
+      c.width = FW; c.height = FH;
+      c.getContext('2d', { willReadFrequently: true }).drawImage(img, rx, ry, rw, rh, 0, 0, FW, FH);
+      strips.push(c);
+    } catch (_) {
+      strips.push(null);
+    }
+    if (onProgress && (idx % 5 === 0 || idx === N - 1)) onProgress(idx / Math.max(1, N) * 0.5);
+  }
+  // 2. 分批拼接 + 并行识别（通用核心）。
+  // 核心的进度是 0→1，这里映射到 0.5→1，与裁剪阶段 0→0.5 衔接，避免进度条倒退。
+  return await ssBatchOcrStripsCore(strips, FW, FH,
+    onProgress ? (frac, ...rest) => onProgress(0.5 + frac * 0.5, ...rest) : undefined);
+}
+
+/**
+ * timer 抽样推算：只对首/中/尾 3 帧识别计时器，用最小二乘拟合
+ * timer ≈ a×视频时间 + b，再推算其余帧。同一段连续录制中该关系近似线性，
+ * 这样既保留纠错面板的计时数据，又不用为每帧都跑一次 timer OCR。
+ * @returns Promise<Array<number|null>>
+ */
+async function ssEstimateTimerValues(job, loadImage) {
+  const { regions, timestamps } = job;
+  const N = timestamps.length;
+  const out = new Array(N).fill(null);
+  const sampleIdxs = [...new Set([0, Math.floor(N / 2), N - 1])].filter(i => i >= 0 && i < N);
+  const pts = [];
+  for (const idx of sampleIdxs) {
+    try {
+      const img = await loadImage(idx);
+      const r = await ssOcrReadRegionFromImage(img, regions.timer, 'timer', job.v);
+      const tv = ssParseTimerText(r.value);
+      if (tv !== null) pts.push({ t: timestamps[idx], v: tv });
+    } catch (_) {}
+  }
+  if (pts.length >= 2) {
+    const n = pts.length;
+    const sumT = pts.reduce((s, p) => s + p.t, 0);
+    const sumV = pts.reduce((s, p) => s + p.v, 0);
+    const sumTT = pts.reduce((s, p) => s + p.t * p.t, 0);
+    const sumTV = pts.reduce((s, p) => s + p.t * p.v, 0);
+    const denom = n * sumTT - sumT * sumT;
+    if (Math.abs(denom) > 1e-9) {
+      const a = (n * sumTV - sumT * sumV) / denom;
+      const b = (sumV - a * sumT) / n;
+      for (let idx = 0; idx < N; idx++) out[idx] = a * timestamps[idx] + b;
+    }
+  } else if (pts.length === 1) {
+    // 只有 1 个可信点：只填该点，其余留空（交给纠错面板手动修正）
+    const idx = sampleIdxs[pts.length - 1];
+    out[idx] = pts[0].v;
+  }
+  return out;
+}
+
 // ===== 绘制片段范围内的速度曲线（委托给统一图表函数）=====
 function ssDrawSegmentSpeedChart() {
   ssDrawChart({ filterZeroSpeed: true });
@@ -5746,6 +6631,13 @@ function ssParseSpeedText(text) {
 }
 
 function ssParseTimerText(text) {
+  // OCR 有时会漏掉分钟位，把 "21.891" 读成单个分隔符格式。
+  // 若原文没有冒号，按「秒.毫秒」处理，避免 ssExtractTimerValue 转成 "21:891" 后被误算成 21 分 891 秒。
+  const raw = String(text == null ? '' : text).trim();
+  if (raw && !raw.includes(':') && /^\d+[.,]\d+$/.test(raw)) {
+    const n = parseFloat(raw.replace(',', '.'));
+    return isFinite(n) ? n : null;
+  }
   const val = ssExtractTimerValue(text);
   if (!val) return null;
   // 转换为秒数
@@ -5754,7 +6646,10 @@ function ssParseTimerText(text) {
     return parseInt(parts[0]) * 60 + parseInt(parts[1]) + parseInt(parts[2]) / Math.pow(10, parts[2].length);
   }
   if (parts.length === 2) {
-    return parseInt(parts[0]) * 60 + parseInt(parts[1]);
+    // "X:Y" 中 Y≥60 不可能是合法秒数，视为漏读分钟的秒.毫秒
+    const a = parseInt(parts[0]), b = parseInt(parts[1]);
+    if (b >= 60) return a + b / Math.pow(10, parts[1].length);
+    return a * 60 + b;
   }
   return null;
 }
@@ -5782,6 +6677,9 @@ function ssStartSettle(fromX, fromY) {
   _ssSettle = { start: performance.now(), fromX, fromY };
   const tick = () => {
     if (!_ssSettle) return;
+    // 兜底：空数据时 ssDrawChart 会提前 return、不会清 _ssSettle，
+    // 这里按时间强制结束，避免无限 rAF 持续吃 CPU/电量
+    if (performance.now() - _ssSettle.start > 600) { _ssSettle = null; return; }
     try { ssDrawChart(); } catch (_) {}
     if (_ssSettle) requestAnimationFrame(tick);
   };
@@ -5868,9 +6766,11 @@ const SS_SPEED_MAP = [
 ];
 
 // 仪表读数 → 真实速度（按当前单位互转；映射本身以 km/h 定义）
-function ssDashToReal(v) {
+// ctx 可选：默认片段对比 ssState；同帧对比传入自己的 { speedUnit }
+function ssDashToReal(v, ctx) {
   if (typeof v !== 'number' || !isFinite(v) || v <= 0) return v;
-  const k = ssState.speedUnit === 'mph' ? 1.609344 : 1;
+  const C = ctx || ssState;
+  const k = C.speedUnit === 'mph' ? 1.609344 : 1;
   const d = v * k;                       // → km/h
   let real = d;
   for (let i = SS_SPEED_MAP.length - 1; i >= 0; i--) {
@@ -5881,17 +6781,21 @@ function ssDashToReal(v) {
 }
 
 // 按当前模式取一条曲线的数据：虚速原样返回，真实速度逐点反算
-function ssSeriesFor(id) {
-  const arr = ssState.speedData[id];
-  if (ssState.speedMode !== 'real' || !Array.isArray(arr)) return arr;
+// ctx 可选：默认片段对比的 ssState；同帧对比传入自己的 { speedData, speedMode }
+function ssSeriesFor(id, ctx) {
+  const C = ctx || ssState;
+  const arr = C.speedData[id];
+  if (C.speedMode !== 'real' || !Array.isArray(arr)) return arr;
   return arr.map(d => (d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0)
-    ? Object.assign({}, d, { speed: ssDashToReal(d.speed) })
+    ? Object.assign({}, d, { speed: ssDashToReal(d.speed, C) })
     : d);
 }
 
 // 当前模式下 Y 轴上限：虚速与真实速度都按游戏上限 600（mph 375），保证两种模式刻度一致
-function ssSpeedAxisMax() {
-  return ssState.speedUnit === 'mph' ? 375 : 600;
+// ctx 可选：默认片段对比 ssState
+function ssSpeedAxisMax(ctx) {
+  const C = ctx || ssState;
+  return C.speedUnit === 'mph' ? 375 : 600;
 }
 
 // 同步切换控件的选中态
@@ -5913,7 +6817,9 @@ function ssSetSpeedMode(mode) {
 }
 
 function ssDrawChart(opts = {}) {
-  const canvas = document.getElementById('ss-speedChart');
+  // C：数据源上下文（默认片段对比 ssState；同帧对比传入自己的 videos/speedData/speedUnit）
+  const C = opts.ctx || ssState;
+  const canvas = document.getElementById(opts.canvasId || 'ss-speedChart');
   if (!canvas) { console.error('[SpeedScope] canvas not found'); return; }
 
   const { w, h, dpr } = ssChartSize(canvas);
@@ -5937,14 +6843,14 @@ function ssDrawChart(opts = {}) {
 
   // 收集所有数据点确定范围（数据已是相对时间，X=0 对应各视频起点）
   let allData = [];
-  const videoIds = Object.keys(ssState.speedData);
+  const videoIds = Object.keys(C.speedData);
   const colors = SS_SERIES_COLORS;
   const filterZero = opts.filterZeroSpeed === true;
   // 当前速度模式对应的曲线数据（虚速 / 真实速度）
   const seriesMap = {};
-  videoIds.forEach(id => { seriesMap[id] = ssSeriesFor(id); });
+  videoIds.forEach(id => { seriesMap[id] = ssSeriesFor(id, C); });
 
-  console.log('[SpeedScope] ssDrawChart: videoIds =', videoIds, 'speedData keys =', Object.keys(ssState.speedData));
+  if (SS_DEBUG) console.log('[SpeedScope] ssDrawChart: videoIds =', videoIds, 'speedData keys =', Object.keys(C.speedData));
 
   // 扫描进行中：扫描头取「已经真正画出来的最右端」，而不是扫描线程读到的时间。
   // 这样即使某帧 OCR 失败被过滤，头也不会跑到曲线前面去。
@@ -5959,7 +6865,7 @@ function ssDrawChart(opts = {}) {
     }
   });
 
-  console.log('[SpeedScope] ssDrawChart: allData.length =', allData.length);
+  if (SS_DEBUG) console.log('[SpeedScope] ssDrawChart: allData.length =', allData.length);
 
   if (allData.length === 0) {
     ctx.fillStyle = theme.textMuted;
@@ -5983,7 +6889,7 @@ function ssDrawChart(opts = {}) {
   // Y 轴始终固定为游戏速度上限：虚速与真实速度都是 0–600（mph 375）。
   // 这样扫描过程中、成品曲线、以及两种速度模式之间的纵向刻度完全一致，不会二次缩放。
   minSpeed = 0;
-  maxSpeed = ssSpeedAxisMax();
+  maxSpeed = ssSpeedAxisMax(C);
 
   // X 轴的数据自适应范围（成品目标值）——在套用扫描锁定之前保存
   const fitMaxX = maxX;
@@ -6013,29 +6919,30 @@ function ssDrawChart(opts = {}) {
   const xRange = { min: minX, max: maxX };
   const yRange = { min: minSpeed, max: maxSpeed };
 
-  // 通过zoom和pan调整范围（zoom>1=放大=缩小可见范围）
-  const zoom = ssState.chartZoom || 1;
+  // 通过zoom和pan调整范围（zoom>1=放大=缩小可见范围）——从当前画布的数据源上下文读取，
+  // 同帧对比用 state 持久化的 zoom/pan，片段对比用 ssState，互不干扰
+  const zoom = C.chartZoom || 1;
   const xSpan = (xRange.max - xRange.min) / zoom;
   const ySpan = (yRange.max - yRange.min) / zoom;
   const xCenter = (xRange.min + xRange.max) / 2;
   const yCenter = (yRange.min + yRange.max) / 2;
-  xRange.min = xCenter - xSpan / 2 + ssState.chartPanX * xSpan * 0.1;
-  xRange.max = xCenter + xSpan / 2 + ssState.chartPanX * xSpan * 0.1;
-  yRange.min = yCenter - ySpan / 2 + ssState.chartPanY * ySpan * 0.1;
-  yRange.max = yCenter + ySpan / 2 + ssState.chartPanY * ySpan * 0.1;
+  xRange.min = xCenter - xSpan / 2 + (C.chartPanX || 0) * xSpan * 0.1;
+  xRange.max = xCenter + xSpan / 2 + (C.chartPanX || 0) * xSpan * 0.1;
+  yRange.min = yCenter - ySpan / 2 + (C.chartPanY || 0) * ySpan * 0.1;
+  yRange.max = yCenter + ySpan / 2 + (C.chartPanY || 0) * ySpan * 0.1;
 
   // 限制pan确保不超出图表范围
   const origXSpan = (maxX - minX) / zoom;
   const origYSpan = (maxSpeed - minSpeed) / zoom;
   const maxPanX = Math.max(0, (origXSpan - (xRange.max - xRange.min)) / 2 / (xSpan * 0.1));
   const maxPanY = Math.max(0, (origYSpan - (yRange.max - yRange.min)) / 2 / (ySpan * 0.1));
-  ssState.chartPanX = Math.max(-maxPanX, Math.min(maxPanX, ssState.chartPanX));
-  ssState.chartPanY = Math.max(-maxPanY, Math.min(maxPanY, ssState.chartPanY));
+  C.chartPanX = Math.max(-maxPanX, Math.min(maxPanX, C.chartPanX || 0));
+  C.chartPanY = Math.max(-maxPanY, Math.min(maxPanY, C.chartPanY || 0));
   // 重新计算
-  xRange.min = xCenter - xSpan / 2 + ssState.chartPanX * xSpan * 0.1;
-  xRange.max = xCenter + xSpan / 2 + ssState.chartPanX * xSpan * 0.1;
-  yRange.min = yCenter - ySpan / 2 + ssState.chartPanY * ySpan * 0.1;
-  yRange.max = yCenter + ySpan / 2 + ssState.chartPanY * ySpan * 0.1;
+  xRange.min = xCenter - xSpan / 2 + C.chartPanX * xSpan * 0.1;
+  xRange.max = xCenter + xSpan / 2 + C.chartPanX * xSpan * 0.1;
+  yRange.min = yCenter - ySpan / 2 + C.chartPanY * ySpan * 0.1;
+  yRange.max = yCenter + ySpan / 2 + C.chartPanY * ySpan * 0.1;
 
   // 绘制网格
   ssDrawGrid(ctx, chartW, chartH, padding, xRange, yRange);
@@ -6078,7 +6985,7 @@ function ssDrawChart(opts = {}) {
     } else {
       ssDrawCurve(ctx, validData, color, chartW, chartH, padding, xRange, yRange, animAlpha);
     }
-    const vName = ssState.videos.find(v => v.id === id);
+    const vName = C.videos.find(v => v.id === id);
     legendItems.push({ name: vName ? vName.name : `视频${i + 1}`, color });
   });
 
@@ -6092,12 +6999,17 @@ function ssDrawChart(opts = {}) {
   ctx.save();
   ctx.translate(15, padding.top + chartH / 2);
   ctx.rotate(-Math.PI / 2);
-  const speedLabel = (ssState.speedMode === 'real' ? 'REAL SPEED' : 'SPEED') + (ssState.speedUnit === 'mph' ? ' (MPH)' : ' (KM/H)');
+  const speedLabel = (C.speedMode === 'real' ? 'REAL SPEED' : 'SPEED') + (C.speedUnit === 'mph' ? ' (MPH)' : ' (KM/H)');
   ctx.fillText(speedLabel, 0, 0);
   ctx.restore();
 
-  // 设置缩放和拖拽事件
-  ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange);
+  // 设置缩放和拖拽事件（传入本次绘制的数据源与画布 id，避免同帧对比误用片段对比状态）
+  ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange, {
+    ctx: C,
+    canvasId: opts.canvasId || 'ss-speedChart',
+    legendId: opts.legendId || 'ssChartLegend',
+    redraw: () => ssDrawChart(opts)
+  });
 
   // ===== 扫描识别头（实时扫描进度标记，带平滑动画）=====
   // 扫描期间两条曲线共用同一个头，位置取已绘制曲线的最右端，
@@ -6194,7 +7106,7 @@ function ssDrawChart(opts = {}) {
   if (canvas._resizeObserver) { canvas._resizeObserver.disconnect(); canvas._resizeObserver = null; }
 
   // 更新图例HTML
-  const legendContainer = document.getElementById('ss-chartLegend');
+  const legendContainer = document.getElementById(opts.legendId || 'ss-chartLegend');
   if (legendContainer) {
     legendContainer.innerHTML = legendItems.map(item =>
       `<span class="ss-legend-item"><span class="ss-legend-swatch" style="background:${item.color}"></span>${escapeHTML(item.name)}</span>`
@@ -6433,9 +7345,11 @@ function ssDrawCurve(ctx, data, color, chartW, chartH, padding, xRange, yRange, 
 }
 
 // ===== SpeedScope 图表交互 =====
-function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange) {
+function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange, opts = {}) {
   // 每次重绘都更新绘制参数（tooltip/点击定位依赖最新范围，否则数值与曲线位置错位）
+  // 同时更新数据源上下文：同帧对比与片段对比共用本函数，事件闭包必须读到当前画布对应的 C。
   canvas._chartParams = { chartW, chartH, padding, xRange, yRange };
+  canvas._chartOpts = opts;
 
   // 防止重复添加事件监听器
   if (canvas._chartListenersAttached) return;
@@ -6464,12 +7378,14 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
   let lastTooltipUpdate = 0;
   const TOOLTIP_THROTTLE = 16; // ~60fps
 
-  // 鼠标滚轮缩放
+  // 鼠标滚轮缩放（缩放状态挂在数据源上下文上，两个板块互不干扰）
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const delta = e.deltaY > 0 ? 0.9 : 1.1;
-    ssState.chartZoom = Math.max(0.5, Math.min(5, ssState.chartZoom * delta));
-    ssDrawChart();
+    const C = canvas._chartOpts.ctx || ssState;
+    C.chartZoom = Math.max(0.5, Math.min(5, (C.chartZoom || 1) * delta));
+    const redraw = canvas._chartOpts.redraw;
+    if (redraw) redraw(); else ssDrawChart();
   }, { passive: false });
 
   // 鼠标拖拽平移
@@ -6506,11 +7422,13 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
       if (Math.abs(totalDx) > 4 || Math.abs(totalDy) > 4) hasDragged = true;
       const dx = (e.clientX - lastPanX) / p.chartW;
       const dy = (e.clientY - lastPanY) / p.chartH;
-      ssState.chartPanX += dx * 5;
-      ssState.chartPanY -= dy * 5;
+      const C = canvas._chartOpts.ctx || ssState;
+      C.chartPanX = (C.chartPanX || 0) + dx * 5;
+      C.chartPanY = (C.chartPanY || 0) - dy * 5;
       lastPanX = e.clientX;
       lastPanY = e.clientY;
-      ssDrawChart();
+      const redraw = canvas._chartOpts.redraw;
+      if (redraw) redraw(); else ssDrawChart();
       return;
     }
 
@@ -6526,11 +7444,12 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
       crosshair.style.width = '1px';
       crosshair.style.transform = `translateX(${mouseX}px)`;
 
-      // 收集各视频在该时刻的速度
+      // 收集各视频在该时刻的速度（数据源取自当前画布对应的上下文）
       const lines = [];
       const colors = SS_SERIES_COLORS;
-      ssState.videos.forEach((v, i) => {
-        const data = ssSeriesFor(v.id);
+      const C = canvas._chartOpts.ctx || ssState;
+      C.videos.forEach((v, i) => {
+        const data = ssSeriesFor(v.id, C);
         if (!data || data.length === 0) return;
         const c = colors[i % colors.length];
         const valid = data.filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
@@ -6555,7 +7474,7 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
           const dist = Math.abs(sorted[j].time - hoverTime);
           if (dist < minDist) { minDist = dist; nearest = sorted[j]; }
         }
-        lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:50%;background:${c};flex-shrink:0;display:inline-block;"></span><span style="color:#a1a1aa;">${escapeHTML(v.name)}</span><span style="color:#fff;font-weight:700;">${nearest.speed.toFixed(1)}</span><span style="color:#a1a1aa;">${ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H'}</span></div>`);
+        lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:50%;background:${c};flex-shrink:0;display:inline-block;"></span><span style="color:#a1a1aa;">${escapeHTML(v.name)}</span><span style="color:#fff;font-weight:700;">${nearest.speed.toFixed(1)}</span><span style="color:#a1a1aa;">${C.speedUnit === 'mph' ? 'MPH' : 'KM/H'}</span></div>`);
       });
 
       tooltip.innerHTML = `<div style="margin-bottom:6px;color:#fff;font-weight:700;letter-spacing:0.02em;">时间 ${hoverTime.toFixed(2)}s</div>` + lines.join('');
@@ -6609,7 +7528,8 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
 
     // 找最长片段时长（与播放总时长/滑块映射一致）
     let totalDur = 0;
-    ssState.videos.forEach(v => {
+    const C = canvas._chartOpts.ctx || ssState;
+    C.videos.forEach(v => {
       const videoEl = document.getElementById(`ss-seg-video-el-${v.id}`);
       if (!videoEl) return;
       const dur = (parseFloat(videoEl.dataset.end) || 0) - (parseFloat(videoEl.dataset.start) || 0);
@@ -6627,11 +7547,11 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
     const timeDisplay = document.getElementById('ss-segTimeDisplay');
     if (timeDisplay) timeDisplay.textContent = elapsed.toFixed(1) + 's';
 
-    // seek 视频
+    // seek 视频（点击定位是片段对比专属：CS 图表的 totalDur=0 会在上面提前 return）
     if (ssSyncEngine) {
       ssSyncEngine.seekTo(elapsed);
     } else {
-      ssState.videos.forEach(v => {
+      C.videos.forEach(v => {
         const videoEl = document.getElementById(`ss-seg-video-el-${v.id}`);
         if (!videoEl) return;
         const startTime = parseFloat(videoEl.dataset.start) || 0;
@@ -6675,14 +7595,16 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
     if (Math.abs(totalDx) > 4 || Math.abs(totalDy) > 4) touchHasDragged = true;
 
     if (touchHasDragged) {
-      // 触屏拖拽平移
+      // 触屏拖拽平移（同样使用当前画布的数据源）
       const dx = (touch.clientX - touchStartX) / p.chartW;
       const dy = (touch.clientY - touchStartY) / p.chartH;
-      ssState.chartPanX += dx * 5;
-      ssState.chartPanY -= dy * 5;
+      const Ct = canvas._chartOpts.ctx || ssState;
+      Ct.chartPanX = (Ct.chartPanX || 0) + dx * 5;
+      Ct.chartPanY = (Ct.chartPanY || 0) - dy * 5;
       touchStartX = touch.clientX;
       touchStartY = touch.clientY;
-      ssDrawChart();
+      const redraw = canvas._chartOpts.redraw;
+      if (redraw) redraw(); else ssDrawChart();
     } else {
       // 触屏悬浮提示
       const now = performance.now();
@@ -6701,8 +7623,9 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
 
         const lines = [];
         const colors = SS_SERIES_COLORS;
-        ssState.videos.forEach((v, i) => {
-          const data = ssState.speedData[v.id];
+        const Ct = canvas._chartOpts.ctx || ssState;
+        Ct.videos.forEach((v, i) => {
+          const data = ssSeriesFor(v.id, Ct);
           if (!data || data.length === 0) return;
           const c = colors[i % colors.length];
           const valid = data.filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
@@ -6723,7 +7646,7 @@ function ssSetupChartInteraction(canvas, chartW, chartH, padding, xRange, yRange
             const dist = Math.abs(sorted[j].time - hoverTime);
             if (dist < minDist) { minDist = dist; nearest = sorted[j]; }
           }
-lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:50%;background:${c};flex-shrink:0;display:inline-block;"></span><span style="color:#a1a1aa;">${escapeHTML(v.name)}</span><span style="color:#fff;font-weight:700;">${nearest.speed.toFixed(1)}</span><span style="color:#a1a1aa;">${ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H'}</span></div>`);
+lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="width:8px;height:8px;border-radius:50%;background:${c};flex-shrink:0;display:inline-block;"></span><span style="color:#a1a1aa;">${escapeHTML(v.name)}</span><span style="color:#fff;font-weight:700;">${nearest.speed.toFixed(1)}</span><span style="color:#a1a1aa;">${Ct.speedUnit === 'mph' ? 'MPH' : 'KM/H'}</span></div>`);
         });
 
         tooltip.innerHTML = `<div style="margin-bottom:6px;color:#fff;font-weight:700;letter-spacing:0.02em;">时间 ${hoverTime.toFixed(2)}s</div>` + lines.join('');
@@ -6756,7 +7679,8 @@ lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="w
         const clickTime = p.xRange.min + ratio * (p.xRange.max - p.xRange.min);
 
         let totalDur = 0;
-        ssState.videos.forEach(v => {
+        const Ct = canvas._chartOpts.ctx || ssState;
+        Ct.videos.forEach(v => {
           const videoEl = document.getElementById(`ss-seg-video-el-${v.id}`);
           if (!videoEl) return;
           const dur = (parseFloat(videoEl.dataset.end) || 0) - (parseFloat(videoEl.dataset.start) || 0);
@@ -6772,7 +7696,7 @@ lines.push(`<div style="display:flex;align-items:center;gap:7px;"><span style="w
             if (ssSyncEngine) {
               ssSyncEngine.seekTo(elapsed);
             } else {
-              ssState.videos.forEach(v => {
+              Ct.videos.forEach(v => {
                 const videoEl = document.getElementById(`ss-seg-video-el-${v.id}`);
                 if (!videoEl) return;
                 const startTime = parseFloat(videoEl.dataset.start) || 0;
@@ -7204,18 +8128,23 @@ function ssCell(v) {
 
 function ssGameTimeText(sec) {
   if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '';
-  const m = Math.floor(sec / 60);
-  const secPart = Math.floor(sec % 60);
-  const ms = Math.round((sec - Math.floor(sec)) * 1000);
+  // 先四舍五入总毫秒再拆分，避免 1.9996 被拆成 00:01.1000（非法格式）
+  const totalMs = Math.round(sec * 1000);
+  const m = Math.floor(totalMs / 60000);
+  const secPart = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
   return String(m).padStart(2, '0') + ':' + String(secPart).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
 }
 
-function ssToKmh(v) {
+function ssToKmh(v, ctx) {
+  const C = ctx || ssState;
   if (typeof v !== 'number' || !isFinite(v)) return '';
-  return Number((v * (ssState.speedUnit === 'mph' ? 1.609344 : 1)).toFixed(3));
+  return Number((v * (C.speedUnit === 'mph' ? 1.609344 : 1)).toFixed(3));
 }
 
-function ssExportCSV() {
+function ssExportCSV(opts = {}) {
+  // C：数据源上下文（默认片段对比；同帧对比传入自己的 videos/speedData）
+  const C = opts.ctx || ssState;
   const headers = ['序号', '导出偏好', '局内时间', '局内时间秒', '速度_kmh',
     'OCR原始时间', 'OCR原始时间秒', 'OCR原始速度_kmh',
     '修正后时间', '修正后时间秒', '修正后速度_kmh',
@@ -7224,8 +8153,8 @@ function ssExportCSV() {
   const lines = [headers.map(ssCell).join(',')];
   let index = 0;
 
-  ssState.videos.forEach(v => {
-    const data = ssState.speedData[v.id];
+  C.videos.forEach(v => {
+    const data = C.speedData[v.id];
     if (!data) return;
     data.forEach(d => {
       if (d.speed == null || !isFinite(d.speed)) return;
@@ -7236,19 +8165,19 @@ function ssExportCSV() {
       const curTimer = d.timerVal;
       const rawSpeed = (d.originalSpeed !== undefined && d.originalSpeed !== null)
         ? d.originalSpeed : d.speed;
-      const curSpeed = (ssState.speedMode === 'real' ? ssDashToReal(d.speed) : d.speed);
+      const curSpeed = (C.speedMode === 'real' ? ssDashToReal(d.speed, C) : d.speed);
       const fields = [
         index,
         '修正后数据',
         ssGameTimeText(t),
         Number(t.toFixed(3)),
-        ssToKmh(curSpeed),
+        ssToKmh(curSpeed, C),
         ssGameTimeText(rawTimer),
         (typeof rawTimer === 'number' && isFinite(rawTimer)) ? Number(rawTimer.toFixed(3)) : '',
-        ssToKmh(rawSpeed),
+        ssToKmh(rawSpeed, C),
         ssGameTimeText(curTimer),
         (typeof curTimer === 'number' && isFinite(curTimer)) ? Number(curTimer.toFixed(3)) : '',
-        ssToKmh(curSpeed),
+        ssToKmh(curSpeed, C),
         (typeof d.rawTime === 'number' && isFinite(d.rawTime)) ? Number(d.rawTime.toFixed(3)) : '',
         'OCR',
         d.userCorrected || d.userCorrectedTimer ? '是' : '否',
@@ -7266,37 +8195,38 @@ function ssExportCSV() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `speedscope_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = opts.fileName || `speedscope_${new Date().toISOString().slice(0, 10)}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 // ===== SpeedScope 导出PNG =====
-function ssExportPNG() {
-  const canvas = document.getElementById('ss-speedChart');
+function ssExportPNG(opts = {}) {
+  const canvas = document.getElementById(opts.canvasId || 'ss-speedChart');
   if (!canvas) return;
 
   const link = document.createElement('a');
-  link.download = `speedscope_${new Date().toISOString().slice(0, 10)}.png`;
+  link.download = opts.fileName || `speedscope_${new Date().toISOString().slice(0, 10)}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
 }
 
 // ===== SpeedScope 导出图表（SVG 格式，可在矢量编辑器中打开）=====
-function ssExportChart() {
-  const canvas = document.getElementById('ss-speedChart');
+function ssExportChart(opts = {}) {
+  const C = opts.ctx || ssState;
+  const canvas = document.getElementById(opts.canvasId || 'ss-speedChart');
   if (!canvas) return;
   const w = canvas.width, h = canvas.height;
   // 从 canvas 提取每条曲线的路径数据，重新渲染为 SVG
   const colors = SS_SERIES_COLORS;
-  const unit = ssState.speedUnit === 'mph' ? 'MPH' : 'KM/H';
+  const unit = C.speedUnit === 'mph' ? 'MPH' : 'KM/H';
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`;
   svg += `<rect width="${w}" height="${h}" fill="#0a0a0a"/>`;
   svg += `<style>.axis{stroke:#444;stroke-width:1;fill:none}.grid{stroke:#222;stroke-width:0.5;fill:none}.label{fill:#888;font:11px monospace}.title{fill:#fff;font:13px sans-serif}</style>`;
   // 重新计算坐标
   const allData = [];
-  ssState.videos.forEach(v => {
-    const data = (ssSeriesFor(v.id) || []).filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
+  C.videos.forEach(v => {
+    const data = (ssSeriesFor(v.id, C) || []).filter(d => d && typeof d.speed === 'number' && isFinite(d.speed) && d.speed > 0);
     if (data.length > 0) allData.push({ video: v, data: [...data].sort((a, b) => a.time - b.time) });
   });
   if (allData.length === 0) { showAlert('提示', '无可导出的数据'); return; }
@@ -7307,7 +8237,7 @@ function ssExportChart() {
     if (p.speed < yMin) yMin = p.speed;
     if (p.speed > yMax) yMax = p.speed;
   }));
-  yMin = 0; yMax = ssSpeedAxisMax();   // 与页面图表一致：虚速/真实速度都固定 0–600（mph 375）
+  yMin = 0; yMax = ssSpeedAxisMax(C);   // 与页面图表一致：虚速/真实速度都固定 0–600（mph 375）
   const padL = 60, padR = 20, padT = 30, padB = 40;
   const cw = w - padL - padR, ch = h - padT - padB;
   const toX = t => padL + ((t - xMin) / Math.max(1, xMax - xMin)) * cw;
@@ -7330,7 +8260,7 @@ function ssExportChart() {
     svg += `<line class="grid" x1="${xp}" y1="${padT}" x2="${xp}" y2="${padT + ch}"/>`;
     svg += `<text class="label" x="${xp}" y="${padT + ch + 14}" text-anchor="middle">${t.toFixed(xStep < 1 ? 1 : 0)}s</text>`;
   }
-  svg += `<text class="title" x="${w / 2}" y="18" text-anchor="middle">${ssState.speedMode === 'real' ? 'REAL SPEED' : 'SPEED'} (${unit})</text>`;
+  svg += `<text class="title" x="${w / 2}" y="18" text-anchor="middle">${C.speedMode === 'real' ? 'REAL SPEED' : 'SPEED'} (${unit})</text>`;
   // 图例：按名称长度动态计算间距，防止重叠
   let legendX = padL;
   allData.forEach((d, i) => {
@@ -7351,7 +8281,7 @@ function ssExportChart() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `speedscope_${new Date().toISOString().slice(0, 10)}.svg`;
+  a.download = opts.fileName || `speedscope_${new Date().toISOString().slice(0, 10)}.svg`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
@@ -7626,21 +8556,24 @@ function ssWithTimeout(promise, ms, label) {
   });
 }
 
-async function ssPredictCanvas(canvas) {
+async function ssPredictCanvas(canvas, timeoutMs) {
+  const to = timeoutMs || OCR_PREDICT_TIMEOUT_MS;
+  let timedOutHandle = null, timedOutId = null;
   try {
     // Worker 池：挑当前待处理最少的实例（并行度由 OCR_CONCURRENCY 与池大小对齐）
     if (ssPPOCR.mode === 'worker' && ssPPOCR.workers.length > 0) {
       const handle = ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
       const bitmap = await createImageBitmap(canvas);
       const id = handle.nextId++;
+      timedOutHandle = handle; timedOutId = id;
       const results = await ssWithTimeout(new Promise((resolve, reject) => {
         handle.pending.set(id, { resolve, reject });
         handle.w.postMessage({ type: 'predict', id, bitmap }, [bitmap]);
-      }), OCR_PREDICT_TIMEOUT_MS, 'OCR worker 推理');
+      }), to, 'OCR worker 推理');
       ssOcrTimeoutStreak = 0;
       return results;
     }
-    const r = await ssWithTimeout(ssPPOCR.ocrInstance.predict(canvas), OCR_PREDICT_TIMEOUT_MS, 'OCR 推理');
+    const r = await ssWithTimeout(ssPPOCR.ocrInstance.predict(canvas), to, 'OCR 推理');
     ssOcrTimeoutStreak = 0;
     return r;
   } catch (e) {
@@ -7649,9 +8582,13 @@ async function ssPredictCanvas(canvas) {
     ssOcrTimeoutStreak++;
     console.warn(`[PP-OCR] 推理超时（累计 ${ssOcrTimeoutStreak}），mode=${ssPPOCR.mode}`);
 
-    // ① worker 单实例挂死：终止并原地重建，挂在该实例上的任务全部放行（跳帧）
+    // ① worker 单实例挂死：先精确清理超时任务的 pending 条目（避免陈旧条目让 pending.size 虚高、
+    // 误导后续调度），再终止并原地重建，挂在该实例上的任务全部放行（跳帧）
+    if (timedOutHandle && timedOutId !== null) {
+      timedOutHandle.pending.delete(timedOutId);
+    }
     if (ssPPOCR.mode === 'worker' && ssPPOCR.workers.length > 0) {
-      const handle = ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
+      const handle = timedOutHandle || ssPPOCR.workers.reduce((a, b) => (b.pending.size < a.pending.size ? b : a));
       try { handle.w.terminate(); } catch (_) {}
       for (const [, p] of handle.pending) { try { p.reject(new Error('OCR worker 已重启')); } catch (_) {} }
       handle.pending.clear();
@@ -7729,7 +8666,7 @@ async function ssExportVideo() {
     if (lowMemDevice && targetRes > 720) {
       targetRes = 720;
       const resSelect = document.getElementById('ssExportRes');
-      if (resSelect) resSelect.value = '720';
+      if (resSelect) resSelect.value = String(RESOPTIONS.indexOf(720));
     }
     const targetFps = FPSOPTIONS[document.getElementById('ssExportFps')?.value || 1];
     const bitrateKey = document.querySelector('#ssBitrateBtns .bitrate-btn.active')?.dataset.val || 'normal';
@@ -7739,7 +8676,7 @@ async function ssExportVideo() {
     if (videoCount >= 4 && targetRes >= 1080) {
       targetRes = 720;
       const resSelect = document.getElementById('ssExportRes');
-      if (resSelect) resSelect.value = '720';
+      if (resSelect) resSelect.value = String(RESOPTIONS.indexOf(720));
     }
 
     // 码率随合成画面总像素数走：多路合成时每一路都要保住单路 1080p 的码率密度
@@ -7957,7 +8894,7 @@ async function ssExportVideo() {
     const progressEl2 = document.getElementById('ssExportVideoProgress');
     if (progressEl2) {
       progressEl2.dataset.state = 'error';
-      progressEl2.textContent = '导出失败: ' + (err.message === 'EXPORT_CANCELLED' ? '导出已取消' : err.message);
+      progressEl2.textContent = '导出失败: ' + (String(err && err.message || err) === 'EXPORT_CANCELLED' ? '导出已取消' : (err && err.message || err));
     }
   } finally {
     exportBtn.disabled = false;
@@ -8437,25 +9374,31 @@ async function ssOcrTestRun() {
   }
 
   const times = ssOcrTestPickTimes(video.duration || 0);
-  for (let i = 0; i < times.length; i++) {
-    await ssSeekVideo(video, times[i]);
-    const result = await ssEnqueueOCR(video, region, test.kind);
-    const thumb = ssOcrTestCaptureThumb(video, region);
-    test.frames.push({
-      time: times[i],
-      value: result.value,
-      raw: result.raw,
-      confidence: result.confidence,
-      thumb,
-      userValue: '',
-    });
-    // 逐帧刷新进度
+  try {
+    for (let i = 0; i < times.length; i++) {
+      await ssSeekVideo(video, times[i]);
+      const result = await ssEnqueueOCR(video, region, test.kind);
+      const thumb = ssOcrTestCaptureThumb(video, region);
+      test.frames.push({
+        time: times[i],
+        value: result.value,
+        raw: result.raw,
+        confidence: result.confidence,
+        thumb,
+        userValue: '',
+      });
+      // 逐帧刷新进度
+      ssOcrTestRender();
+    }
+  } catch (e) {
+    showAlert('错误', '抽帧识别中断：' + (e && e.message || e));
+  } finally {
+    // 任何异常都要恢复按钮状态并释放 video，否则「抽取10帧识别」永久禁用
+    video.removeAttribute('src');
+    video.load();
+    test.running = false;
     ssOcrTestRender();
   }
-  video.removeAttribute('src');
-  video.load();
-  test.running = false;
-  ssOcrTestRender();
 }
 
 // 用户填写正确值
@@ -8555,9 +9498,9 @@ function ssOcrTestRender() {
           <div class="ss-ocr-test-card">
             <img src="${f.thumb}" alt="第${i + 1}帧区域" />
             <div class="ss-ocr-test-time">t=${f.time.toFixed(2)}s</div>
-            <div class="ss-ocr-test-result">识别: <b>${f.value !== '' ? f.value : '(空)'}</b></div>
+            <div class="ss-ocr-test-result">识别: <b>${escapeHTML(f.value !== '' ? String(f.value) : '(空)')}</b></div>
             <div class="ss-ocr-test-conf">置信度 ${Math.round(f.confidence)}%</div>
-            <input class="ss-ocr-test-input" type="text" placeholder="正确值" value="${f.userValue}"
+            <input class="ss-ocr-test-input" type="text" placeholder="正确值" value="${escapeHTML(String(f.userValue || ''))}"
                    onchange="ssOcrTestSetUserValue(${i}, this.value)" />
           </div>
         `).join('')}
@@ -8681,10 +9624,10 @@ function ssOcrTestExportThumbs() {
     const match = ssOcrTestNormalize(h.ocrValue) === ssOcrTestNormalize(h.userValue);
     return `
       <div class="th-card">
-        <div class="th-head">#${i + 1} ${h.videoName || '?'} | ${kindsLabel[h.kind] || h.kind} | t=${Number(h.time).toFixed(2)}s</div>
+        <div class="th-head">#${i + 1} ${escapeHTML(String(h.videoName || '?'))} | ${escapeHTML(String(kindsLabel[h.kind] || h.kind))} | t=${Number(h.time).toFixed(2)}s</div>
         <img src="${h.thumb}" alt="区域图像 ${i + 1}" />
-        <div class="th-meta">识别: <b>${h.ocrValue !== '' ? h.ocrValue : '(空)'}</b>${h.raw !== undefined && h.raw !== '' && h.raw !== h.ocrValue ? ' (raw: ' + h.raw + ')' : ''} | 置信度 ${Math.round(h.confidence || 0)}%</div>
-        <div class="th-meta">纠正: ${h.userValue || '(未填)'} | 结果: ${match ? '✓ 正确' : '✗ 不一致'}</div>
+        <div class="th-meta">识别: <b>${escapeHTML(h.ocrValue !== '' ? String(h.ocrValue) : '(空)')}</b>${h.raw !== undefined && h.raw !== '' && h.raw !== h.ocrValue ? ' (raw: ' + escapeHTML(String(h.raw)) + ')' : ''} | 置信度 ${Math.round(h.confidence || 0)}%</div>
+        <div class="th-meta">纠正: ${escapeHTML(String(h.userValue || '(未填)'))} | 结果: ${match ? '✓ 正确' : '✗ 不一致'}</div>
       </div>`;
   }).join('');
   const win = window.open('', '_blank');
